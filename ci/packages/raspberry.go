@@ -19,14 +19,13 @@ package packages
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/mholt/archiver"
+	"github.com/mholt/archiver/v3"
 	"github.com/mysteriumnetwork/go-ci/env"
 	"github.com/mysteriumnetwork/go-ci/job"
 	"github.com/mysteriumnetwork/go-ci/shell"
@@ -55,7 +54,7 @@ func PackageLinuxRaspberryImage() error {
 	})
 	logconfig.Bootstrap()
 
-	if err := goGet("github.com/debber/debber-v0.3/cmd/debber"); err != nil {
+	if err := goInstall("github.com/debber/debber-v0.3/cmd/debber@latest"); err != nil {
 		return err
 	}
 	if err := shell.NewCmd("bin/build_xgo linux/arm").Run(); err != nil {
@@ -67,7 +66,7 @@ func PackageLinuxRaspberryImage() error {
 	if err := buildMystRaspbianImage(); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 func buildMystRaspbianImage() error {
@@ -100,7 +99,10 @@ func configureRaspbianImage(raspbianImagePath string) error {
 	if err := shell.NewCmd("sudo apt-get update").Run(); err != nil {
 		return err
 	}
-	if err := shell.NewCmd("sudo apt-get install -y qemu qemu-user-static binfmt-support systemd-container").RunWith(envs); err != nil {
+	if err := shell.NewCmd("sudo apt-get install -y openssl qemu-system qemu-user-static binfmt-support systemd-container").RunWith(envs); err != nil {
+		return err
+	}
+	if err := shell.NewCmd("sudo systemctl restart systemd-binfmt").Run(); err != nil {
 		return err
 	}
 	loopDevice, err := device.AttachLoop(raspbianImagePath)
@@ -170,7 +172,7 @@ func fetchRaspbianImage() (filename string, err error) {
 
 	log.Info().Msg("Looking up Raspbian image file")
 	localRaspbianZip, err := storageClient.GetCacheableFile("raspbian", func(object types.Object) bool {
-		return strings.Contains(aws.ToString(object.Key), "-raspbian-buster-lite")
+		return strings.Contains(aws.ToString(object.Key), "-raspios-trixie-armhf-lite.img.zip")
 	})
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch raspbian image: %w", err)
@@ -192,7 +194,7 @@ func fetchRaspbianImage() (filename string, err error) {
 		return "", err
 	}
 
-	extractedFiles, err := ioutil.ReadDir(localRaspbianImgDir)
+	extractedFiles, err := os.ReadDir(localRaspbianImgDir)
 	if err != nil {
 		return "", err
 	}

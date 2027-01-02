@@ -18,6 +18,7 @@
 package tequilapi
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strings"
@@ -50,17 +51,26 @@ type APIServer interface {
 	Address() (string, error)
 }
 
+// stopTimeout limits how long Stop waits for requests in progress. Event streams never
+// finish on their own, so they always take the whole time.
+const stopTimeout = time.Second
+
 type apiServer struct {
 	errorChannel chan error
 	listener     net.Listener
 
-	gin *gin.Engine
+	http *http.Server
+}
+
+type jwtAuthenticator interface {
+	ValidateToken(token string) (bool, error)
 }
 
 // NewServer creates http api server for given address port and http handler
 func NewServer(
 	listener net.Listener,
 	nodeOptions node.Options,
+	authenticator jwtAuthenticator,
 	handlers []func(e *gin.Engine) error,
 ) (APIServer, error) {
 	gin.SetMode(modeFromOptions(nodeOptions))
@@ -70,6 +80,14 @@ func NewServer(
 	g.Use(cors.New(corsConfig))
 	g.Use(middlewares.NewHostFilter())
 	g.Use(apierror.ErrorHandler)
+
+	if nodeOptions.TequilapiSecured {
+		g.Use(middlewares.ApplyMiddlewareTokenAuth(authenticator))
+	}
+
+	// Set to protect localhost-only endpoints due to use of nodeUI proxy
+	// With this set, context.ClientIP() will return only IP set by trusted proxy, not by a client!
+	g.SetTrustedProxies([]string{"127.0.0.1"})
 
 	for _, h := range handlers {
 		err := h(g)
@@ -82,7 +100,7 @@ func NewServer(
 		errorChannel: make(chan error, 1),
 		listener:     listener,
 
-		gin: g,
+		http: &http.Server{Handler: g},
 	}
 
 	return &server, nil
@@ -96,12 +114,21 @@ func modeFromOptions(options node.Options) string {
 	return gin.ReleaseMode
 }
 
-// Stop method stops underlying http server
+// Stop method stops underlying http server. No request is answered after it returns,
+// also not on connections that clients keep open.
 func (server *apiServer) Stop() {
+	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+	defer cancel()
+	if err := server.http.Shutdown(ctx); err != nil {
+		log.Warn().Err(err).Msg("API requests still in progress, closing their connections")
+		server.http.Close()
+	}
+	// The http server doesn't know the listener if it was never started.
 	server.listener.Close()
 }
 
-// Wait method waits for http server to finish handling requests (i.e. when Stop() was called)
+// Wait method waits for http server to finish handling requests (i.e. when Stop() was called).
+// It returns an error only if the server ended for another reason.
 func (server *apiServer) Wait() error {
 	return <-server.errorChannel
 }
@@ -123,7 +150,11 @@ func (server *apiServer) StartServing() {
 }
 
 func (server *apiServer) serve() {
-	server.errorChannel <- http.Serve(server.listener, server.gin)
+	err := server.http.Serve(server.listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil // Stop was called.
+	}
+	server.errorChannel <- err
 }
 
 func extractBoundAddress(listener net.Listener) (string, error) {

@@ -19,7 +19,6 @@ package pingpong
 
 import (
 	"encoding/hex"
-	"io/ioutil"
 	"math/big"
 	"os"
 	"strings"
@@ -27,9 +26,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/pkg/errors"
-	"github.com/stretchr/testify/assert"
-
 	"github.com/mysteriumnetwork/node/core/storage/boltdb"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/market"
@@ -37,6 +33,9 @@ import (
 	"github.com/mysteriumnetwork/node/session"
 	"github.com/mysteriumnetwork/node/session/mbtime"
 	"github.com/mysteriumnetwork/payments/crypto"
+	"github.com/mysteriumnetwork/payments/observer"
+	"github.com/pkg/errors"
+	"github.com/stretchr/testify/assert"
 )
 
 const (
@@ -77,7 +76,7 @@ func (mac *mockHermesCaller) UpdatePromiseFee(promise crypto.Promise, newFee *bi
 	return promise, nil
 }
 
-func (mac *mockHermesCaller) GetConsumerData(chainID int64, id string) (HermesUserInfo, error) {
+func (mac *mockHermesCaller) GetConsumerData(chainID int64, id string, cacheTime time.Duration) (HermesUserInfo, error) {
 	return HermesUserInfo{}, nil
 }
 
@@ -89,8 +88,12 @@ func (mac *mockHermesCaller) SyncProviderPromise(promise crypto.Promise, signer 
 	return nil
 }
 
+func (mac *mockHermesCaller) RefreshLatestProviderPromise(chainID int64, id string, hashlock, recoveryData []byte, signer identity.Signer) (crypto.Promise, error) {
+	return crypto.Promise{}, nil
+}
+
 func Test_InvoiceTracker_Start_Stop(t *testing.T) {
-	dir, err := ioutil.TempDir("", "invoice_tracker_test")
+	dir, err := os.MkdirTemp("", "invoice_tracker_test")
 	assert.Nil(t, err)
 	defer os.RemoveAll(dir)
 
@@ -139,7 +142,7 @@ func Test_InvoiceTracker_Start_Stop(t *testing.T) {
 }
 
 func Test_InvoiceTracker_Start_RefusesLargeFee(t *testing.T) {
-	dir, err := ioutil.TempDir("", "invoice_tracker_test")
+	dir, err := os.MkdirTemp("", "invoice_tracker_test")
 	assert.Nil(t, err)
 	defer os.RemoveAll(dir)
 
@@ -188,7 +191,7 @@ func Test_InvoiceTracker_Start_RefusesLargeFee(t *testing.T) {
 }
 
 func Test_InvoiceTracker_Start_BubblesHermesCheckError(t *testing.T) {
-	dir, err := ioutil.TempDir("", "invoice_tracker_test")
+	dir, err := os.MkdirTemp("", "invoice_tracker_test")
 	assert.Nil(t, err)
 	defer os.RemoveAll(dir)
 
@@ -239,7 +242,7 @@ func Test_InvoiceTracker_Start_BubblesHermesCheckError(t *testing.T) {
 }
 
 func Test_InvoiceTracker_BubblesErrors(t *testing.T) {
-	dir, err := ioutil.TempDir("", "invoice_tracker_test")
+	dir, err := os.MkdirTemp("", "invoice_tracker_test")
 	assert.Nil(t, err)
 	defer os.RemoveAll(dir)
 
@@ -296,7 +299,7 @@ func Test_InvoiceTracker_BubblesErrors(t *testing.T) {
 }
 
 func Test_InvoiceTracker_SendsInvoice(t *testing.T) {
-	dir, err := ioutil.TempDir("", "invoice_tracker_test")
+	dir, err := os.MkdirTemp("", "invoice_tracker_test")
 	assert.Nil(t, err)
 	defer os.RemoveAll(dir)
 
@@ -349,7 +352,7 @@ func Test_InvoiceTracker_SendsInvoice(t *testing.T) {
 }
 
 func Test_InvoiceTracker_FirstInvoice_Has_Static_Value(t *testing.T) {
-	dir, err := ioutil.TempDir("", "invoice_tracker_test")
+	dir, err := os.MkdirTemp("", "invoice_tracker_test")
 	assert.Nil(t, err)
 	defer os.RemoveAll(dir)
 
@@ -401,7 +404,7 @@ func Test_InvoiceTracker_FirstInvoice_Has_Static_Value(t *testing.T) {
 }
 
 func Test_InvoiceTracker_FreeServiceSendsInvoices(t *testing.T) {
-	dir, err := ioutil.TempDir("", "invoice_tracker_test")
+	dir, err := os.MkdirTemp("", "invoice_tracker_test")
 	assert.Nil(t, err)
 	defer os.RemoveAll(dir)
 
@@ -560,7 +563,7 @@ func Test_calculateMaxNotReceivedExchangeMessageCount(t *testing.T) {
 }
 
 func generateExchangeMessage(t *testing.T, amount *big.Int, invoice crypto.Invoice, channel string) (crypto.ExchangeMessage, string) {
-	dir, err := ioutil.TempDir("", "invoice_tracker_test")
+	dir, err := os.MkdirTemp("", "invoice_tracker_test")
 	assert.Nil(t, err)
 	defer os.RemoveAll(dir)
 
@@ -586,7 +589,7 @@ func generateExchangeMessage(t *testing.T, amount *big.Int, invoice crypto.Invoi
 }
 
 func TestInvoiceTracker_receiveExchangeMessageOrTimeout(t *testing.T) {
-	dir, err := ioutil.TempDir("", "invoice_tracker_test")
+	dir, err := os.MkdirTemp("", "invoice_tracker_test")
 	assert.Nil(t, err)
 	defer os.RemoveAll(dir)
 
@@ -724,6 +727,54 @@ func TestInvoiceTracker_receiveExchangeMessageOrTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInvoiceTracker_handlePromiseErrorsReportsSuccessfulCompletion(t *testing.T) {
+	it := &InvoiceTracker{
+		stop:          make(chan struct{}),
+		promiseErrors: make(chan error, 1),
+	}
+
+	result := make(chan error)
+	close(result)
+
+	it.handlePromiseErrors(result)
+
+	assert.NoError(t, <-it.promiseErrors)
+}
+
+func TestInvoiceTracker_handlePromiseErrorsDoesNotReportSuccessAfterError(t *testing.T) {
+	it := &InvoiceTracker{
+		stop:          make(chan struct{}),
+		promiseErrors: make(chan error, 2),
+	}
+
+	result := make(chan error, 1)
+	result <- ErrHermesInternal
+	close(result)
+
+	it.handlePromiseErrors(result)
+
+	assert.ErrorIs(t, <-it.promiseErrors, ErrHermesInternal)
+	select {
+	case err := <-it.promiseErrors:
+		t.Fatalf("unexpected extra promise result: %v", err)
+	default:
+	}
+}
+
+func TestInvoiceTracker_handleHermesErrorResetsFailureCountOnSuccess(t *testing.T) {
+	it := &InvoiceTracker{
+		deps: InvoiceTrackerDeps{
+			MaxHermesFailureCount: 10,
+		},
+	}
+
+	assert.NoError(t, it.handleHermesError(ErrHermesInternal))
+	assert.Equal(t, uint64(1), it.hermesFailureCount)
+
+	assert.NoError(t, it.handleHermesError(nil))
+	assert.Zero(t, it.hermesFailureCount)
 }
 
 func TestInvoiceTracker_handleHermesError(t *testing.T) {
@@ -871,6 +922,17 @@ func (mp *mockPublisher) Unsubscribe(topic string, fn interface{}) error {
 
 func (mp *mockPublisher) UnsubscribeWithUID(topic, uid string, fn interface{}) error {
 	return nil
+}
+
+type mockObserver struct {
+}
+
+func (mo *mockObserver) GetHermeses(f *observer.HermesFilter) (observer.HermesesResponse, error) {
+	return observer.HermesesResponse{}, nil
+}
+
+func (mo *mockObserver) GetHermesData(chainId int64, hermesAddress common.Address) (*observer.HermesResponse, error) {
+	return nil, nil
 }
 
 func TestInvoiceTracker_validateExchangeMessage(t *testing.T) {

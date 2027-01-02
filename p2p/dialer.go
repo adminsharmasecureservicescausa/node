@@ -39,6 +39,7 @@ import (
 	"github.com/mysteriumnetwork/node/p2p/compat"
 	"github.com/mysteriumnetwork/node/pb"
 	"github.com/mysteriumnetwork/node/router"
+	"github.com/mysteriumnetwork/node/services/quic/connection/server"
 	"github.com/mysteriumnetwork/node/trace"
 )
 
@@ -66,6 +67,9 @@ func NewDialer(broker brokerConnector, signer identity.SignerFactory, verifierFa
 
 // dialer implements Dialer interface.
 type dialer struct {
+	quicSessionsMu sync.Mutex
+	quicSessions   *server.SessionListener
+
 	portPool        port.ServicePortSupplier
 	broker          brokerConnector
 	consumerPinger  natConsumerPinger
@@ -105,36 +109,82 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 		return nil, fmt.Errorf("could not exchange config: %w", err)
 	}
 
-	if serviceType != "openvpn" { // OpenVPN does this automatically, we don't need to perform it manually.
+	if config.compatibility < 2 {
+		return nil, fmt.Errorf("peer using compatibility version lower than 2: %d", config.compatibility)
+	}
+
+	// With reverse connect the provider's addresses are known only once it connects,
+	// so they are excluded from the default routes then.
+	if serviceType != "openvpn" && serviceType != "quic_scraping" && !config.reverseConnect { // OpenVPN does this automatically, we don't need to perform it manually, QUIC don't need this.
 		if err := router.ExcludeIP(net.ParseIP(config.peerIP())); err != nil {
 			return nil, fmt.Errorf("failed to exclude peer IP from default routes: %w", err)
 		}
 	}
 
-	if _, err := firewall.AllowIPAccess(config.peerPublicIP); err != nil {
-		return nil, fmt.Errorf("could not add peer IP firewall rule: %w", err)
-	}
+	var quicSession quicSessionServer
+	var reverseListeners []*net.UDPConn
+	if serviceType == "quic_scraping" {
+		quicSession, config.peerURL, err = m.startQUICSession(ctx, config.compatibility)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := firewall.AllowIPAccess(config.peerPublicIP); err != nil {
+			return nil, fmt.Errorf("could not add peer IP firewall rule: %w", err)
+		}
 
-	config.publicIP, config.localPorts, err = m.prepareLocalPorts(config)
-	if err != nil {
-		return nil, fmt.Errorf("could not prepare ports: %w", err)
-	}
+		if config.reverseConnect {
+			config.publicIP, config.localPorts, reverseListeners, err = m.prepareReversePorts(config)
+			if err != nil {
+				return nil, fmt.Errorf("could not prepare reverse connect ports: %w", err)
+			}
 
-	config.publicPorts = stunPorts(consumerID, m.eventBus, config.localPorts...)
+			// The ports are reachable as they are, STUN would only slow the connect down.
+			config.publicPorts = config.localPorts
+		} else {
+			config.publicIP, config.localPorts, err = m.prepareLocalPorts(config)
+			if err != nil {
+				return nil, fmt.Errorf("could not prepare ports: %w", err)
+			}
+
+			config.publicPorts = stunPorts(consumerID, m.eventBus, config.localPorts...)
+		}
+	}
 
 	// Finally send consumer encrypted and signed connect config in ack message.
 	err = m.ackConfigExchange(config, ctx, brokerConn, providerID, serviceType, consumerID)
 	if err != nil {
+		if quicSession != nil {
+			quicSession.Close()
+		}
+		closeUDPConns(reverseListeners)
 		return nil, fmt.Errorf("could not ack config: %w", err)
 	}
 
 	dial := m.dialPinger
-	if len(config.peerPorts) == requiredConnCount {
+	if quicSession != nil {
+		dial = m.dialQUIC(quicSession)
+	} else if config.reverseConnect {
+		dial = m.dialReverse(reverseListeners)
+	} else if len(config.peerPorts) == requiredConnCount {
 		dial = m.dialDirect
 	}
 	conn1, conn2, err := dial(ctx, providerID, config)
 	if err != nil {
+		if quicSession != nil {
+			quicSession.Close()
+		}
 		return nil, fmt.Errorf("could not dial p2p channel: %w", err)
+	}
+
+	var reverseIPs *reversePeerIPs
+	if config.reverseConnect {
+		reverseIPs, err = excludeReversePeerIPs(conn1, conn2)
+		if err != nil {
+			conn1.Close()
+			conn2.Close()
+			return nil, err
+		}
 	}
 
 	// Wait until provider confirms that channel handlers are ready.
@@ -143,20 +193,68 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 	case <-peerReady:
 		log.Debug().Msg("Received handlers ready message from provider")
 	case <-ctx.Done():
-		return nil, errors.New("timeout while performing configuration exchange")
+		if quicSession != nil {
+			quicSession.Close()
+		}
+		if reverseIPs != nil {
+			conn1.Close()
+			conn2.Close()
+			reverseIPs.remove()
+		}
+		return nil, fmt.Errorf("timeout while performing configuration exchange: %w", ctx.Err())
 	}
 
-	channel, err := newChannel(conn1, config.privateKey, config.peerPubKey, config.compatibility)
-	if err != nil {
-		return nil, fmt.Errorf("could not create p2p channel during dial: %w", err)
+	var channel communicationChannel
+	if serviceType == "quic_scraping" {
+		channel = newChannelQuic(conn1, providerID, config.compatibility)
+		channel.setUpnpPortsRelease(func() {
+			if err := quicSession.Close(); err != nil {
+				log.Error().Err(err).Msg("Failed to close QUIC session")
+			}
+		})
+	} else {
+		kcpChannel, err := newChannel(conn1, config.privateKey, config.peerPubKey, config.compatibility)
+		if err != nil {
+			if reverseIPs != nil {
+				reverseIPs.remove()
+			}
+			return nil, fmt.Errorf("could not create p2p channel during dial: %w", err)
+		}
+
+		if reverseIPs != nil {
+			// Closing the channel removes the exclusion of its peer's IP, the release
+			// function removes the rest.
+			kcpChannel.setUpnpPortsRelease(reverseIPs.removeServiceIP)
+			if err := kcpChannel.followPeer(); err != nil {
+				kcpChannel.Close()
+				return nil, fmt.Errorf("could not follow reverse connected peer: %w", err)
+			}
+		}
+
+		channel = kcpChannel
 	}
+
 	channel.setTracer(tracer)
 	channel.setServiceConn(conn2)
 	channel.setPeerID(providerID)
-	channel.launchReadSendLoops()
+
+	if err := channel.launchReadSendLoops(); err != nil {
+		channel.Close()
+		return nil, fmt.Errorf("could not launch read send loops: %w", err)
+	}
+
 	config.tracer.EndStage(traceAck)
 
 	return channel, nil
+}
+
+type communicationChannel interface {
+	Channel
+	setTracer(tracer *trace.Tracer)
+	setServiceConn(conn ServiceConn)
+	setPeerID(id identity.Identity)
+	setUpnpPortsRelease(release func())
+	launchReadSendLoops() error
 }
 
 func (m *dialer) connect(contactDef ContactDefinition, tracer *trace.Tracer) (conn nats.Connection, err error) {
@@ -190,8 +288,10 @@ func (m *dialer) startConfigExchange(config *p2pConnectConfig, ctx context.Conte
 		return nil, fmt.Errorf("could not generate consumer p2p keys: %w", err)
 	}
 
+	reverseConnect := reverseConnectRequested(serviceType)
 	beginExchangeMsg := &pb.P2PConfigExchangeMsg{
-		PublicKey: pubKey.Hex(),
+		PublicKey:      pubKey.Hex(),
+		ReverseConnect: reverseConnect,
 	}
 	log.Debug().Msgf("Consumer %s sending public key %s to provider %s", consumerID.Address, beginExchangeMsg.PublicKey, providerID.Address)
 	packedMsg, err := packSignedMsg(m.signer, consumerID, beginExchangeMsg)
@@ -220,7 +320,6 @@ func (m *dialer) startConfigExchange(config *p2pConnectConfig, ctx context.Conte
 	if err != nil {
 		return nil, fmt.Errorf("could not decrypt peer conn config: %w", err)
 	}
-	log.Debug().Msgf("Consumer %s received provider %s with config: %v", consumerID.Address, providerID.Address, peerConnConfig)
 
 	config.publicKey = pubKey
 	config.compatibility = int(peerConnConfig.Compatibility)
@@ -228,6 +327,11 @@ func (m *dialer) startConfigExchange(config *p2pConnectConfig, ctx context.Conte
 	config.peerPubKey = peerPubKey
 	config.peerPublicIP = peerConnConfig.PublicIP
 	config.peerPorts = int32ToIntSlice(peerConnConfig.Ports)
+	config.peerURL = peerConnConfig.Url
+	config.reverseConnect = reverseConnect && peerConnConfig.GetReverseConnect()
+	if reverseConnect && !config.reverseConnect {
+		log.Debug().Msgf("Provider %s does not support reverse connect, connecting as before", providerID.Address)
+	}
 	return config, nil
 }
 
@@ -238,6 +342,7 @@ func (m *dialer) ackConfigExchange(config *p2pConnectConfig, ctx context.Context
 	connConfig := &pb.P2PConnectConfig{
 		PublicIP:      config.publicIP,
 		Ports:         intToInt32Slice(config.publicPorts),
+		Url:           config.peerURL,
 		Compatibility: compat.Compatibility,
 	}
 	connConfigCiphertext, err := encryptConnConfigMsg(connConfig, config.privateKey, config.peerPubKey)
@@ -259,7 +364,6 @@ func (m *dialer) ackConfigExchange(config *p2pConnectConfig, ctx context.Context
 	// This is why we use broker Request method to be sure that Provider processed our given configuration.
 	// To improve speed here investigate options to reduce broker communication round trip.
 	_, err = m.sendSignedMsg(ctx, configExchangeACKSubject(providerID, serviceType), packedMsg, brokerConn)
-
 	if err != nil {
 		return fmt.Errorf("could not send signed msg: %v", err)
 	}
@@ -285,7 +389,45 @@ func (m *dialer) prepareLocalPorts(config *p2pConnectConfig) (string, []int, err
 	return publicIP, localPorts, nil
 }
 
-func (m *dialer) dialDirect(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (*net.UDPConn, *net.UDPConn, error) {
+// prepareReversePorts binds the ports the provider connects to with reverse connect.
+func (m *dialer) prepareReversePorts(config *p2pConnectConfig) (string, []int, []*net.UDPConn, error) {
+	trace := config.tracer.StartStage("Consumer P2P exchange (reverse ports)")
+	defer config.tracer.EndStage(trace)
+
+	publicIP, err := m.ipResolver.GetPublicIP()
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("could not get public IP: %w", err)
+	}
+
+	localPorts, err := acquireLocalPorts(m.portPool, requiredConnCount)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("could not acquire local ports: %w", err)
+	}
+
+	listeners, err := listenReverseConnect(defaultInterfaceAddress(), localPorts)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	return publicIP, localPorts, listeners, nil
+}
+
+// dialReverse waits for the provider to connect to the listeners.
+func (m *dialer) dialReverse(listeners []*net.UDPConn) func(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
+	return func(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
+		trace := config.tracer.StartStage("Consumer P2P dial (reverse)")
+		defer config.tracer.EndStage(trace)
+
+		conns, err := acceptReverseConnect(ctx, listeners, config.privateKey, config.peerPubKey)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return conns[0], conns[1], nil
+	}
+}
+
+func (m *dialer) dialDirect(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
 	trace := config.tracer.StartStage("Consumer P2P dial (upnp)")
 	defer config.tracer.EndStage(trace)
 
@@ -312,7 +454,13 @@ func (m *dialer) dialDirect(ctx context.Context, providerID identity.Identity, c
 	return conn1, conn2, err
 }
 
-func (m *dialer) dialPinger(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (*net.UDPConn, *net.UDPConn, error) {
+func (m *dialer) dialQUIC(quicSession quicSessionServer) func(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
+	return func(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
+		return quicSession.Conns(ctx)
+	}
+}
+
+func (m *dialer) dialPinger(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
 	trace := config.tracer.StartStage("Consumer P2P dial (pinger)")
 	defer config.tracer.EndStage(trace)
 
@@ -321,7 +469,7 @@ func (m *dialer) dialPinger(ctx context.Context, providerID identity.Identity, c
 	}
 
 	ip := defaultInterfaceAddress()
-	log.Debug().Msgf("Pinging provider %s with IP %s using ports %v:%v", providerID.Address, config.peerIP(), config.localPorts, config.peerPorts)
+	log.Debug().Msgf("Pinging provider %s  using ports %v:%v", providerID.Address, config.localPorts, config.peerPorts)
 	conns, err := m.consumerPinger.PingProviderPeer(ctx, ip, config.peerIP(), config.localPorts, config.peerPorts, consumerInitialTTL, requiredConnCount)
 	if err != nil {
 		return nil, nil, fmt.Errorf("could not ping peer: %w", err)

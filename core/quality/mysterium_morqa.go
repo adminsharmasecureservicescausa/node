@@ -21,15 +21,17 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"sync"
 	"time"
 
+	gocache "github.com/patrickmn/go-cache"
 	"github.com/rs/zerolog/log"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/mysteriumnetwork/metrics"
+	"github.com/mysteriumnetwork/node/core/node"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/requests"
 )
@@ -60,6 +62,8 @@ type MysteriumMORQA struct {
 
 	once sync.Once
 	stop chan struct{}
+
+	cache *gocache.Cache
 }
 
 type batchWithTimeout struct {
@@ -76,8 +80,10 @@ func NewMorqaClient(httpClient *requests.HTTPClient, baseURL string, signer iden
 		signer:  signer,
 
 		batch:   make(map[string]*batchWithTimeout),
-		metrics: make(chan metric, maxBatchMetricsToKeep),
+		metrics: make(chan metric, 1000*maxBatchMetricsToKeep),
 		stop:    make(chan struct{}),
+
+		cache: gocache.New(1*time.Minute, 10*time.Minute),
 	}
 
 	return morqa
@@ -132,7 +138,7 @@ func (m *MysteriumMORQA) signBatch(owner string, batch *metrics.Batch) (string, 
 
 	signature, err := m.signer(identity.FromAddress(owner)).Sign(bin)
 	if err != nil {
-		return "", fmt.Errorf("failed to sing metrics event: %w", err)
+		return "", fmt.Errorf("failed to sign metrics event: %w", err)
 	}
 
 	return signature.Base64(), nil
@@ -233,6 +239,27 @@ func (m *MysteriumMORQA) sendMetrics(owner string) error {
 	return nil
 }
 
+// MonitoringStatus retrieve monitoring statuses.
+func (m *MysteriumMORQA) MonitoringStatus(providerIds []string) MonitoringStatusResponse {
+	payload := struct {
+		Providers []string `json:"providers"`
+	}{Providers: providerIds}
+
+	request, err := m.newRequestJSON(http.MethodPost, "providers/monitoring-status", &payload)
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed creating request POST: /providers/monitoring-status")
+		return map[string]MonitoringStatus{}
+	}
+
+	var r MonitoringStatusResponse
+	if err = m.doRequestAndCacheResponse(request, time.Minute, &r); err != nil {
+		log.Warn().Err(err).Msg("Failed parsing response from POST: /providers/monitoring-status")
+		return nil
+	}
+
+	return r
+}
+
 // ProposalsQuality returns a list of proposals with a quality parameters.
 func (m *MysteriumMORQA) ProposalsQuality() []ProposalQuality {
 	request, err := m.newRequestJSON(http.MethodGet, "providers/quality", nil)
@@ -242,16 +269,8 @@ func (m *MysteriumMORQA) ProposalsQuality() []ProposalQuality {
 		return nil
 	}
 
-	response, err := m.client.Do(request)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to request proposals quality")
-
-		return nil
-	}
-	defer response.Body.Close()
-
 	var qualityResponse []ProposalQuality
-	if err = parseResponseJSON(response, &qualityResponse); err != nil {
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &qualityResponse); err != nil {
 		log.Warn().Err(err).Msg("Failed to parse proposals quality")
 
 		return nil
@@ -269,18 +288,10 @@ func (m *MysteriumMORQA) ProviderSessions(providerID string) []ProviderSession {
 		return nil
 	}
 
-	response, err := m.client.Do(request)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to request proposals quality")
-
-		return nil
-	}
-	defer response.Body.Close()
-
 	var responseBody struct {
 		Connects []ProviderSession `json:"connects"`
 	}
-	if err = parseResponseJSON(response, &responseBody); err != nil {
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &responseBody); err != nil {
 		log.Warn().Err(err).Msg("Failed to parse proposals quality")
 
 		return nil
@@ -288,11 +299,192 @@ func (m *MysteriumMORQA) ProviderSessions(providerID string) []ProviderSession {
 	return responseBody.Connects
 }
 
+// ProviderStatuses fetch provider connectivity statuses from quality oracle.
+func (m *MysteriumMORQA) ProviderStatuses(providerID string) (node.MonitoringAgentStatuses, error) {
+	id := identity.FromAddress(providerID)
+
+	request, err := requests.NewSignedGetRequest(m.baseURL, "provider/statuses", m.signer(id))
+	if err != nil {
+		return nil, err
+	}
+
+	var statuses node.MonitoringAgentStatuses
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &statuses); err != nil {
+		log.Err(err).Msg("Failed to parse provider monitoring agent statuses")
+		return nil, err
+	}
+
+	return statuses, nil
+}
+
+// ProviderSessionsList fetch provider sessions list from quality oracle.
+func (m *MysteriumMORQA) ProviderSessionsList(id identity.Identity, rangeTime string) ([]node.SessionItem, error) {
+	request, err := requests.NewSignedGetRequest(m.baseURL, fmt.Sprintf("provider/sessions?range=%s", rangeTime), m.signer(id))
+	if err != nil {
+		return nil, err
+	}
+
+	var sessions []node.SessionItem
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &sessions); err != nil {
+		log.Err(err).Msg("Failed to parse provider monitoring sessions list")
+		return nil, err
+	}
+
+	return sessions, nil
+}
+
+// ProviderTransferredData fetch total traffic served by the provider during a period of time from quality oracle.
+func (m *MysteriumMORQA) ProviderTransferredData(id identity.Identity, rangeTime string) (node.TransferredData, error) {
+	var data node.TransferredData
+	request, err := requests.NewSignedGetRequest(m.baseURL, fmt.Sprintf("provider/transferred-data?range=%s", rangeTime), m.signer(id))
+	if err != nil {
+		return data, err
+	}
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &data); err != nil {
+		log.Err(err).Msg("Failed to parse provider transferred data")
+		return data, err
+	}
+
+	return data, nil
+}
+
+// ProviderSessionsCount fetch provider sessions number from quality oracle.
+func (m *MysteriumMORQA) ProviderSessionsCount(id identity.Identity, rangeTime string) (node.SessionsCount, error) {
+	var count node.SessionsCount
+	request, err := requests.NewSignedGetRequest(m.baseURL, fmt.Sprintf("provider/sessions-count?range=%s", rangeTime), m.signer(id))
+	if err != nil {
+		return count, err
+	}
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &count); err != nil {
+		log.Err(err).Msg("Failed to parse provider monitoring sessions count")
+		return count, err
+	}
+
+	return count, nil
+}
+
+// ProviderConsumersCount fetch consumers number served by provider from quality oracle.
+func (m *MysteriumMORQA) ProviderConsumersCount(id identity.Identity, rangeTime string) (node.ConsumersCount, error) {
+	var count node.ConsumersCount
+	request, err := requests.NewSignedGetRequest(m.baseURL, fmt.Sprintf("provider/consumers-count?range=%s", rangeTime), m.signer(id))
+	if err != nil {
+		return count, err
+	}
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &count); err != nil {
+		log.Err(err).Msg("Failed to parse provider monitoring consumers count")
+		return count, err
+	}
+
+	return count, nil
+}
+
+// ProviderEarningsSeries fetch earnings data series metrics from quality oracle.
+func (m *MysteriumMORQA) ProviderEarningsSeries(id identity.Identity, rangeTime string) (node.EarningsSeries, error) {
+	var data node.EarningsSeries
+	request, err := requests.NewSignedGetRequest(m.baseURL, fmt.Sprintf("provider/series-earnings?range=%s", rangeTime), m.signer(id))
+	if err != nil {
+		return data, err
+	}
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &data); err != nil {
+		log.Err(err).Msg("Failed to parse provider series earnings")
+		return data, err
+	}
+
+	return data, nil
+}
+
+// ProviderSessionsSeries fetch earnings data series metrics from quality oracle.
+func (m *MysteriumMORQA) ProviderSessionsSeries(id identity.Identity, rangeTime string) (node.SessionsSeries, error) {
+	var data node.SessionsSeries
+	request, err := requests.NewSignedGetRequest(m.baseURL, fmt.Sprintf("provider/series-sessions?range=%s", rangeTime), m.signer(id))
+	if err != nil {
+		return data, err
+	}
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &data); err != nil {
+		log.Err(err).Msg("Failed to parse provider series sessions")
+		return data, err
+	}
+
+	return data, nil
+}
+
+// ProviderTransferredDataSeries fetch transferred bytes data series metrics from quality oracle.
+func (m *MysteriumMORQA) ProviderTransferredDataSeries(id identity.Identity, rangeTime string) (node.TransferredDataSeries, error) {
+	var data node.TransferredDataSeries
+	request, err := requests.NewSignedGetRequest(m.baseURL, fmt.Sprintf("provider/series-data?range=%s", rangeTime), m.signer(id))
+	if err != nil {
+		return data, err
+	}
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &data); err != nil {
+		log.Err(err).Msg("Failed to parse provider series data")
+		return data, err
+	}
+
+	return data, nil
+}
+
+// ProviderServiceEarnings fetch earnings per service type.
+func (m *MysteriumMORQA) ProviderServiceEarnings(id identity.Identity) (node.EarningsPerService, error) {
+	var data node.EarningsPerService
+	request, err := requests.NewSignedGetRequest(m.baseURL, "provider/service-earnings", m.signer(id))
+	if err != nil {
+		return data, err
+	}
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &data); err != nil {
+		log.Err(err).Msg("Failed to parse service earnings")
+		return data, err
+	}
+
+	return data, nil
+}
+
+// ProviderActivityStats fetch provider activity stats from quality oracle.
+func (m *MysteriumMORQA) ProviderActivityStats(id identity.Identity) (node.ActivityStats, error) {
+	var stats node.ActivityStats
+	request, err := requests.NewSignedGetRequest(m.baseURL, fmt.Sprintf("provider/activity-stats"), m.signer(id))
+	if err != nil {
+		return stats, err
+	}
+
+	if err = m.doRequestAndCacheResponse(request, 10*time.Minute, &stats); err != nil {
+		log.Err(err).Msg("Failed to parse provider activity stats")
+		return stats, err
+	}
+
+	return stats, nil
+}
+
+// ProviderQuality fetch provider quality from quality oracle.
+func (m *MysteriumMORQA) ProviderQuality(id identity.Identity) (node.QualityInfo, error) {
+	var res node.QualityInfo
+	request, err := requests.NewSignedGetRequest(m.baseURL, "provider/quality", m.signer(id))
+	if err != nil {
+		return res, err
+	}
+
+	if err = m.doRequestAndCacheResponse(request, time.Minute, &res); err != nil {
+		log.Err(err).Msg("Failed to parse provider quality")
+		return res, err
+	}
+
+	return res, nil
+}
+
 // SendMetric submits new metric.
 func (m *MysteriumMORQA) SendMetric(id string, event *metrics.Event) error {
-	m.metrics <- metric{
-		owner: id,
-		event: event,
+	select {
+	case m.metrics <- metric{owner: id, event: event}:
+	case <-time.After(10 * time.Second):
+		log.Warn().Msgf("Timeout waiting for metric store, skipping it %v:%v", id, event)
 	}
 
 	return nil
@@ -335,8 +527,41 @@ func (m *MysteriumMORQA) newRequestBinary(method, path string, payload proto.Mes
 	return request, err
 }
 
+func (m *MysteriumMORQA) doRequestAndCacheResponse(request *http.Request, ttl time.Duration, dto interface{}) error {
+	if err, ok := m.cache.Get("err" + request.URL.RequestURI()); ok {
+		return err.(error)
+	}
+
+	if resp, ok := m.cache.Get(request.URL.RequestURI()); ok {
+		serializedDTO, err := json.Marshal(resp)
+		if err != nil {
+			return err
+		}
+
+		return json.Unmarshal(serializedDTO, dto)
+	}
+
+	response, err := m.client.Do(request)
+	if err != nil {
+		m.cache.Set("err"+request.URL.RequestURI(), err, ttl)
+		log.Warn().Err(err).Msg("Failed to request proposals quality")
+
+		return nil
+	}
+	defer response.Body.Close()
+
+	if err := parseResponseJSON(response, dto); err != nil {
+		m.cache.Set("err"+request.URL.RequestURI(), err, ttl)
+		return err
+	}
+
+	m.cache.Set(request.URL.RequestURI(), dto, ttl)
+
+	return nil
+}
+
 func parseResponseJSON(response *http.Response, dto interface{}) error {
-	responseJSON, err := ioutil.ReadAll(response.Body)
+	responseJSON, err := io.ReadAll(response.Body)
 	if err != nil {
 		return err
 	}

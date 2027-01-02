@@ -37,3 +37,17 @@ func (r MMNApiKeyRequest) Validate() *apierror.APIError {
 	}
 	return v.Err()
 }
+
+// MMNLinkRedirectResponse claim link response
+// swagger:model MMNLinkRedirectResponse
+type MMNLinkRedirectResponse struct {
+	Link string `json:"link"`
+}
+
+// MMNGrantVerificationResponse message received via redirect from mystnodes.com
+// swagger:model MMNGrantVerificationResponse
+type MMNGrantVerificationResponse struct {
+	ApiKey                        string `json:"api_key"`
+	WalletAddress                 string `json:"wallet_address"`
+	IsEligibleForFreeRegistration bool   `json:"is_eligible_for_free_registration"`
+}

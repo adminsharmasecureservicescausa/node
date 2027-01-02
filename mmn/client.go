@@ -18,14 +18,16 @@
 package mmn
 
 import (
+	"encoding/json"
+
 	"github.com/rs/zerolog/log"
 
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/requests"
 )
 
-// NodeInformationDto contains node information to be sent to MMN
-type NodeInformationDto struct {
+// NodeClaimRequest contains node information to be sent to MMN
+type NodeClaimRequest struct {
 	// local IP is used to give quick access to WebUI from MMN
 	LocalIP     string `json:"local_ip"`
 	Identity    string `json:"identity"`
@@ -34,6 +36,15 @@ type NodeInformationDto struct {
 	OS          string `json:"os"`
 	Arch        string `json:"arch"`
 	NodeVersion string `json:"node_version"`
+	RedirectURL string `json:"redirect_url,omitempty"`
+}
+
+func (ncr NodeClaimRequest) json() ([]byte, error) {
+	payload, err := json.Marshal(ncr)
+	if err != nil {
+		return []byte{}, err
+	}
+	return payload, nil
 }
 
 // NewClient returns MMN API client
@@ -51,9 +62,10 @@ type client struct {
 	signer     identity.SignerFactory
 }
 
-// RegisterNode does an HTTP call to MMN and registers node
-func (m *client) RegisterNode(info *NodeInformationDto) error {
-	log.Debug().Msgf("Registering node to MMN: %+v", *info)
+// ClaimNode does an HTTP call to MMN and registers node
+func (m *client) ClaimNode(info NodeClaimRequest) error {
+	// APIKey is intentionally omitted: this request contains an MMN credential.
+	log.Debug().Msgf("Registering node to MMN: identity=%s vendor_id=%s os=%s arch=%s node_version=%s", info.Identity, info.VendorID, info.OS, info.Arch, info.NodeVersion)
 
 	id := identity.FromAddress(info.Identity)
 	req, err := requests.NewSignedPostRequest(m.mmnAddress, "node", info, m.signer(id))

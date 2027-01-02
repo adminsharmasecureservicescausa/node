@@ -387,6 +387,7 @@ func (it *InvoiceTracker) updateMaxUnpaid() {
 	}
 
 	it.deps.MaxNotPaidInvoice = bigger
+	log.Debug().Str("invoice_amount", it.deps.MaxNotPaidInvoice.String()).Msg("Max invoice amount increased")
 }
 
 func (it *InvoiceTracker) updateTimer() {
@@ -400,6 +401,7 @@ func (it *InvoiceTracker) updateTimer() {
 		newMaxTime = maxTime
 	}
 	it.deps.ChargePeriod = newMaxTime
+	log.Debug().Int64("change_period (ms)", it.deps.ChargePeriod.Milliseconds()).Msg("Max charge period increased")
 }
 
 // WaitFirstInvoice waits for a first invoice to be paid.
@@ -424,8 +426,24 @@ func (it *InvoiceTracker) WaitFirstInvoice(wait time.Duration) error {
 }
 
 func (it *InvoiceTracker) handlePromiseErrors(ch <-chan error) {
+	hadResult := false
 	for err := range ch {
-		it.promiseErrors <- err
+		hadResult = true
+		select {
+		case it.promiseErrors <- err:
+		case <-it.stop:
+			return
+		}
+	}
+
+	// HermesPromiseHandler closes the channel without sending a value when a
+	// promise request completes successfully. Propagate that completion so the
+	// tracker can reset its consecutive Hermes failure count.
+	if !hadResult {
+		select {
+		case it.promiseErrors <- nil:
+		case <-it.stop:
+		}
 	}
 }
 
@@ -465,12 +483,6 @@ func (it *InvoiceTracker) getNotSentExchangeMessageCount() uint64 {
 	return it.notSentExchangeMessageCount
 }
 
-func (it *InvoiceTracker) generateR() []byte {
-	r := make([]byte, 32)
-	crand.Read(r)
-	return r
-}
-
 func (it *InvoiceTracker) saveLastExchangeMessage(em crypto.ExchangeMessage) {
 	it.lastExchangeMessageLock.Lock()
 	defer it.lastExchangeMessageLock.Unlock()
@@ -505,10 +517,17 @@ func (it *InvoiceTracker) sendInvoice(isCritical bool) error {
 		log.Debug().Msgf("Being lenient for the first payment, asking for %v", shouldBe)
 	}
 
-	r := it.generateR()
-	invoice := crypto.CreateInvoice(it.agreementID, shouldBe, new(big.Int), r, it.chainID())
+	r, err := crypto.GenerateR()
+	if err != nil {
+		return fmt.Errorf("failed to generate R: %w", err)
+	}
+	invoice, err := crypto.CreateInvoice(it.agreementID, shouldBe, new(big.Int), r, it.chainID())
+	if err != nil {
+		return fmt.Errorf("failed to create invoice: %w", err)
+	}
+
 	invoice.Provider = it.deps.ProviderID.Address
-	err := it.deps.PeerInvoiceSender.Send(invoice)
+	err = it.deps.PeerInvoiceSender.Send(invoice)
 	if err != nil {
 		return err
 	}
@@ -656,7 +675,7 @@ func (it *InvoiceTracker) validateExchangeMessage(em crypto.ExchangeMessage) err
 		if err != nil {
 			return errors.Wrap(err, "could not get channel implementation")
 		}
-		chimp = hermesData.ChannelImplAddress
+		chimp = hermesData.ChannelImpl
 	}
 
 	addr, err := it.deps.AddressProvider.GetArbitraryChannelAddress(common.HexToAddress(em.HermesID), registry, chimp, it.deps.Peer.ToCommonAddress())

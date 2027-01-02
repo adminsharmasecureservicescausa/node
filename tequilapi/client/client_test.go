@@ -24,7 +24,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mysteriumnetwork/node/core/node"
+	"github.com/mysteriumnetwork/node/core/monitoring"
 
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/stretchr/testify/assert"
@@ -49,7 +49,7 @@ func Test_NATStatus_ReturnsStatus(t *testing.T) {
 	status, err := client.NATStatus()
 
 	assert.NoError(t, err)
-	assert.Equal(t, node.Failed, status.Status)
+	assert.Equal(t, monitoring.Failed, status.Status)
 }
 
 func Test_NATStatus_ReturnsError(t *testing.T) {
@@ -88,6 +88,20 @@ func TestConnectionErrorIsReturnedByClientInsteadOfDoubleParsing(t *testing.T) {
 	assert.EqualError(t, err, "server responded with an error: 500 (http://test-api-whatever/connection) [internal] \n{\n\t\"message\" : \"me haz faild\"\n}\n")
 	//when doing http request, response body should always be closed by client - otherwise persistent connections are leaking
 	assert.True(t, responseBody.Closed)
+}
+
+func TestOnlyServiceStartSavesTheSelection(t *testing.T) {
+	var requests []string
+	client := Client{http: &httpClient{http: requestDoer(func(req *http.Request) (*http.Response, error) {
+		requests = append(requests, req.Method+" "+req.URL.RequestURI())
+		return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	}), baseURL: "http://node"}}
+
+	_, err := client.ServiceStart(contract.ServiceStartRequest{})
+	assert.NoError(t, err)
+	_, err = client.ServiceRestore(contract.ServiceStartRequest{})
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"POST /services", "POST /services?ignore_user_config=true"}, requests)
 }
 
 func mockHTTPClient(t *testing.T, method, url string, statusCode int, response string) httpClientInterface {

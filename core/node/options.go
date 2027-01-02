@@ -60,6 +60,7 @@ type Options struct {
 	TequilapiPort          int
 	FlagTequilapiDebugMode bool
 	TequilapiEnabled       bool
+	TequilapiSecured       bool
 	BindAddress            string
 	UI                     OptionsUI
 	FeedbackURL            string
@@ -81,26 +82,24 @@ type Options struct {
 	Payments OptionsPayments
 
 	Consumer bool
+	Mobile   bool
 
 	SwarmDialerDNSHeadstart time.Duration
 	PilvytisAddress         string
 	ObserverAddress         string
+	SSE                     OptionsSSE
 }
 
 // GetOptions retrieves node options from the app configuration.
 func GetOptions() *Options {
 	network := OptionsNetwork{
-		Localnet:            config.GetBool(config.FlagLocalnet),
-		Mainnet:             config.GetBool(config.FlagMainnet),
-		MysteriumAPIAddress: config.GetString(config.FlagAPIAddress),
-		BrokerAddresses:     config.GetStringSlice(config.FlagBrokerAddress),
-		EtherClientRPCL1:    config.GetStringSlice(config.FlagEtherRPCL1),
-		EtherClientRPCL2:    config.GetStringSlice(config.FlagEtherRPCL2),
-		ChainID:             config.GetInt64(config.FlagChainID),
+		Network:          config.GetBlockchainNetwork(config.FlagBlockchainNetwork),
+		DiscoveryAddress: config.GetString(config.FlagDiscoveryAddress),
+		BrokerAddresses:  config.GetStringSlice(config.FlagBrokerAddress),
+		EtherClientRPCL1: config.GetStringSlice(config.FlagEtherRPCL1),
+		EtherClientRPCL2: config.GetStringSlice(config.FlagEtherRPCL2),
+		ChainID:          config.GetInt64(config.FlagChainID),
 		DNSMap: map[string][]string{
-			"location.mysterium.network": {"51.158.129.204"},
-			"quality.mysterium.network":  {"51.158.129.204"},
-			"feedback.mysterium.network": {"116.203.17.150"},
 			"api.ipify.org": {
 				"54.204.14.42", "54.225.153.147", "54.235.83.248", "54.243.161.145",
 				"23.21.109.69", "23.21.126.66",
@@ -145,7 +144,8 @@ func GetOptions() *Options {
 		Transactor: OptionsTransactor{
 			TransactorEndpointAddress:       config.GetString(config.FlagTransactorAddress),
 			ProviderMaxRegistrationAttempts: config.GetInt(config.FlagTransactorProviderMaxRegistrationAttempts),
-			ProviderRegistrationRetryDelay:  config.GetDuration(config.FlagTransactorProviderRegistrationRetryDelay),
+			TransactorFeesValidTime:         config.GetDuration(config.FlagTransactorFeesValidTime),
+			TryFreeRegistration:             config.GetBool(config.FlagProviderTryFreeRegistration),
 		},
 		Affiliator: OptionsAffiliator{
 			AffiliatorEndpointAddress: config.GetString(config.FlagAffiliatorAddress),
@@ -154,6 +154,8 @@ func GetOptions() *Options {
 			MaxAllowedPaymentPercentile:    config.GetInt(config.FlagPaymentsMaxHermesFee),
 			BCTimeout:                      config.GetDuration(config.FlagPaymentsBCTimeout),
 			HermesPromiseSettlingThreshold: config.GetFloat64(config.FlagPaymentsHermesPromiseSettleThreshold),
+			MaxFeeSettlingThreshold:        config.GetFloat64(config.FlagPaymentsPromiseSettleMaxFeeThreshold),
+			MaxUnSettledAmount:             config.GetFloat64(config.FlagPaymentsUnsettledMaxAmount),
 			SettlementTimeout:              config.GetDuration(config.FlagPaymentsHermesPromiseSettleTimeout),
 			SettlementRecheckInterval:      config.GetDuration(config.FlagPaymentsHermesPromiseSettleCheckInterval),
 			BalanceLongPollInterval:        config.GetDuration(config.FlagPaymentsLongBalancePollInterval),
@@ -163,7 +165,7 @@ func GetOptions() *Options {
 			RegistryTransactorPollTimeout:  config.GetDuration(config.FlagPaymentsRegistryTransactorPollTimeout),
 			ConsumerDataLeewayMegabytes:    config.GetUInt64(config.FlagPaymentsConsumerDataLeewayMegabytes),
 			HermesStatusRecheckInterval:    config.GetDuration(config.FlagPaymentsHermesStatusRecheckInterval),
-			ZeroStakeSettlementThreshold:   config.GetFloat64(config.FlagPaymentsZeroStakeUnsettledAmount),
+			MinAutoSettleAmount:            config.GetFloat64(config.FlagPaymentsZeroStakeUnsettledAmount),
 
 			ProviderInvoiceFrequency:      config.GetDuration(config.FlagPaymentsProviderInvoiceFrequency),
 			ProviderLimitInvoiceFrequency: config.GetDuration(config.FlagPaymentsLimitProviderInvoiceFrequency),
@@ -197,6 +199,9 @@ func GetOptions() *Options {
 		Consumer:        config.GetBool(config.FlagConsumer),
 		PilvytisAddress: config.GetString(config.FlagPilvytisAddress),
 		ObserverAddress: config.GetString(config.FlagObserverAddress),
+		SSE: OptionsSSE{
+			Enabled: config.GetBool(config.FlagSSEEnable),
+		},
 	}
 }
 

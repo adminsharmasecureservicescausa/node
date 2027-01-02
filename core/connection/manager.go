@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/gofrs/uuid"
 	"github.com/rs/zerolog/log"
 
 	"github.com/mysteriumnetwork/node/config"
@@ -47,7 +48,7 @@ import (
 )
 
 const (
-	p2pDialTimeout = 60 * time.Second
+	p2pDialTimeout = 20 * time.Second
 )
 
 var (
@@ -65,6 +66,9 @@ var (
 	ErrInsufficientBalance = errors.New("insufficient balance")
 	// ErrUnlockRequired indicates that the consumer identity has not been unlocked yet
 	ErrUnlockRequired = errors.New("unlock required")
+	// ErrPromisedAmountUnknown indicates that the amount which the consumer has already promised could not be loaded
+	// from Hermes. Without it the consumer cannot pay, and the provider would end the session.
+	ErrPromisedAmountUnknown = errors.New("could not load the already promised amount from hermes")
 )
 
 // IPCheckConfig contains common params for connection ip check.
@@ -80,10 +84,43 @@ type KeepAliveConfig struct {
 	MaxSendErrCount int
 }
 
+// PriceDropConfig controls disconnecting a session once the provider's current
+// price falls far enough below the price the session started with, so that the
+// next connection pays the lower price.
+type PriceDropConfig struct {
+	// Enabled turns the price check on.
+	Enabled bool
+	// Percent is how far the per-GiB or the per-hour price has to fall, in
+	// percent of the price the session started with, to disconnect.
+	Percent float64
+	// CheckInterval is how often a session compares the current price with
+	// the price it started with.
+	CheckInterval time.Duration
+}
+
+// minPriceDropCheckInterval rejects intervals that are almost certainly a
+// mistake, such as a number without a unit, which is read as nanoseconds.
+const minPriceDropCheckInterval = time.Second
+
+// Validate returns an error if the config is enabled but cannot be used.
+func (c PriceDropConfig) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if !(c.Percent > 0 && c.Percent <= 100) {
+		return fmt.Errorf("price drop percent must be greater than 0 and at most 100, got %v", c.Percent)
+	}
+	if c.CheckInterval < minPriceDropCheckInterval {
+		return fmt.Errorf("price drop check interval must be at least %v, got %v", minPriceDropCheckInterval, c.CheckInterval)
+	}
+	return nil
+}
+
 // Config contains common configuration options for connection manager.
 type Config struct {
 	IPCheck   IPCheckConfig
 	KeepAlive KeepAliveConfig
+	PriceDrop PriceDropConfig
 }
 
 // DefaultConfig returns default params.
@@ -97,6 +134,11 @@ func DefaultConfig() Config {
 			SendInterval:    5 * time.Second,
 			SendTimeout:     5 * time.Second,
 			MaxSendErrCount: 3,
+		},
+		PriceDrop: PriceDropConfig{
+			Enabled:       true,
+			Percent:       10,
+			CheckInterval: 5 * time.Minute,
 		},
 	}
 }
@@ -116,18 +158,18 @@ type PaymentIssuer interface {
 
 // PriceGetter fetches the current price.
 type PriceGetter interface {
-	GetCurrentPrice(nodeType string, country string) (market.Price, error)
+	GetCurrentPrice(nodeType string, country string, serviceType string) (market.Price, error)
 }
 
 type validator interface {
-	Validate(chainID int64, consumerID identity.Identity, p market.Price) error
+	Validate(chainID int64, consumerID identity.Identity, hermesID common.Address, p market.Price) error
 }
 
 // TimeGetter function returns current time
 type TimeGetter func() time.Time
 
 // PaymentEngineFactory creates a new payment issuer from the given params
-type PaymentEngineFactory func(channel p2p.Channel, consumer, provider identity.Identity, hermes common.Address, proposal proposal.PricedServiceProposal, price market.Price) (PaymentIssuer, error)
+type PaymentEngineFactory func(senderUUID string, channel p2p.Channel, consumer, provider identity.Identity, hermes common.Address, proposal proposal.PricedServiceProposal, price market.Price) (PaymentIssuer, error)
 
 // ProposalLookup returns a service proposal based on predefined conditions.
 type ProposalLookup func() (proposal *proposal.PricedServiceProposal, err error)
@@ -144,6 +186,7 @@ type connectionManager struct {
 	validator            validator
 	p2pDialer            p2p.Dialer
 	timeGetter           TimeGetter
+	pricer               PriceGetter
 
 	// These are populated by Connect at runtime.
 	ctx                    context.Context
@@ -166,6 +209,9 @@ type connectionManager struct {
 	connectOptions ConnectOptions
 
 	activeConnection Connection
+	statsTracker     statsTracker
+
+	uuid string
 }
 
 // NewManager creates connection manager with given dependencies
@@ -180,7 +226,13 @@ func NewManager(
 	validator validator,
 	p2pDialer p2p.Dialer,
 	preReconnect, postReconnect func(),
+	pricer PriceGetter,
 ) *connectionManager {
+	uuid, err := uuid.NewV4()
+	if err != nil {
+		panic(err) // This should never happen.
+	}
+
 	m := &connectionManager{
 		newConnection:        connectionCreator,
 		status:               connectionstate.Status{State: connectionstate.NotConnected},
@@ -197,6 +249,8 @@ func NewManager(
 		timeGetter:           time.Now,
 		preReconnect:         preReconnect,
 		postReconnect:        postReconnect,
+		uuid:                 uuid.String(),
+		pricer:               pricer,
 	}
 
 	m.eventBus.SubscribeAsync(connectionstate.AppTopicConnectionState, m.reconnectOnHold)
@@ -235,7 +289,7 @@ func (m *connectionManager) Connect(consumerID identity.Identity, hermesID commo
 
 	prc := m.priceFromProposal(*proposal)
 
-	err = m.validator.Validate(m.chainID(), consumerID, prc)
+	err = m.validator.Validate(m.chainID(), consumerID, hermesID, prc)
 	if err != nil {
 		return err
 	}
@@ -282,17 +336,20 @@ func (m *connectionManager) Connect(consumerID identity.Identity, hermesID commo
 		return m.handleStartError(sessionID, err)
 	}
 
-	statsPublisher := newStatsPublisher(m.eventBus, m.statsReportInterval)
-	go statsPublisher.start(m, m.activeConnection)
+	m.statsTracker = newStatsTracker(m.eventBus, m.statsReportInterval)
+	go m.statsTracker.start(m, m.activeConnection)
 	m.addCleanup(func() error {
 		log.Trace().Msg("Cleaning: stopping statistics publisher")
 		defer log.Trace().Msg("Cleaning: stopping statistics publisher DONE")
-		statsPublisher.stop()
+		m.statsTracker.stop()
 		return nil
 	})
 
 	go m.consumeConnectionStates(m.activeConnection.State())
 	go m.checkSessionIP(m.channel, m.connectOptions.ConsumerID, m.connectOptions.SessionID, originalPublicIP)
+	if m.config.PriceDrop.Enabled {
+		go m.monitorPrice(m.currentCtx(), *proposal, prc)
+	}
 
 	return nil
 }
@@ -374,7 +431,7 @@ func (m *connectionManager) initSession(tracer *trace.Tracer, prc market.Price) 
 	m.setStatus(func(status *connectionstate.Status) {
 		status.SessionID = sessionID
 	})
-	m.publishSessionCreate(sessionID)
+	m.publishSessionCreate()
 	paymentSession.SetSessionID(string(sessionID))
 	tracer.EndStage(traceStart)
 
@@ -399,7 +456,7 @@ func (m *connectionManager) handleStartError(sessionID session.ID, err error) er
 }
 
 func (m *connectionManager) clearIPCache() {
-	if config.GetBool(config.FlagProxyMode) {
+	if config.GetBool(config.FlagProxyMode) || config.GetBool(config.FlagDVPNMode) {
 		return
 	}
 
@@ -410,7 +467,7 @@ func (m *connectionManager) clearIPCache() {
 
 // checkSessionIP checks if IP has changed after connection was established.
 func (m *connectionManager) checkSessionIP(channel p2p.Channel, consumerID identity.Identity, sessionID session.ID, originalPublicIP string) {
-	if config.GetBool(config.FlagProxyMode) {
+	if config.GetBool(config.FlagProxyMode) || config.GetBool(config.FlagDVPNMode) {
 		return
 	}
 
@@ -474,7 +531,7 @@ func (m *connectionManager) getPublicIP() string {
 }
 
 func (m *connectionManager) paymentLoop(opts ConnectOptions, price market.Price) (PaymentIssuer, error) {
-	payments, err := m.paymentEngineFactory(m.channel, opts.ConsumerID, identity.FromAddress(opts.Proposal.ProviderID), opts.HermesID, opts.Proposal, price)
+	payments, err := m.paymentEngineFactory(m.uuid, m.channel, opts.ConsumerID, identity.FromAddress(opts.Proposal.ProviderID), opts.HermesID, opts.Proposal, price)
 	if err != nil {
 		return nil, err
 	}
@@ -614,7 +671,6 @@ func (m *connectionManager) createP2PSession(c Connection, opts ConnectOptions, 
 	if err != nil {
 		return nil, fmt.Errorf("could not unmarshal session reply to proto: %w", err)
 	}
-	log.Info().Msgf("Provider's session config: %s", string(sessionResponse.Config))
 
 	channel := m.channel
 	m.acknowledge = func() {
@@ -653,18 +709,27 @@ func (m *connectionManager) createP2PSession(c Connection, opts ConnectOptions, 
 	return &sessionResponse, nil
 }
 
-func (m *connectionManager) publishSessionCreate(sessionID session.ID) {
+func (m *connectionManager) publishSessionCreate() {
+	sessionInfo := m.Status()
+	// avoid printing IP address in logs
+	sessionInfo.ConsumerLocation.IP = ""
+
 	m.eventBus.Publish(connectionstate.AppTopicConnectionSession, connectionstate.AppEventConnectionSession{
 		Status:      connectionstate.SessionCreatedStatus,
-		SessionInfo: m.Status(),
+		SessionInfo: sessionInfo,
 	})
 
 	m.addCleanup(func() error {
 		log.Trace().Msg("Cleaning: publishing session ended status")
 		defer log.Trace().Msg("Cleaning: publishing session ended status DONE")
+
+		sessionInfo := m.Status()
+		// avoid printing IP address in logs
+		sessionInfo.ConsumerLocation.IP = ""
+
 		m.eventBus.Publish(connectionstate.AppTopicConnectionSession, connectionstate.AppEventConnectionSession{
 			Status:      connectionstate.SessionEndedStatus,
-			SessionInfo: m.Status(),
+			SessionInfo: sessionInfo,
 		})
 		return nil
 	})
@@ -702,6 +767,17 @@ func (m *connectionManager) Status() connectionstate.Status {
 	return m.status
 }
 
+func (m *connectionManager) UUID() string {
+	m.statusLock.RLock()
+	defer m.statusLock.RUnlock()
+
+	return m.uuid
+}
+
+func (m *connectionManager) Stats() connectionstate.Statistics {
+	return m.statsTracker.stats()
+}
+
 func (m *connectionManager) setStatus(delta func(status *connectionstate.Status)) {
 	m.statusLock.Lock()
 	stateWas := m.status.State
@@ -733,6 +809,10 @@ func (m *connectionManager) statusConnecting(consumerID identity.Identity, accou
 func (m *connectionManager) statusConnected() {
 	m.setStatus(func(status *connectionstate.Status) {
 		status.State = connectionstate.Connected
+		status.ProviderTunnelIP = ""
+		if source, ok := m.activeConnection.(ProviderTunnelIPSource); ok {
+			status.ProviderTunnelIP = source.ProviderTunnelIP()
+		}
 	})
 }
 
@@ -745,6 +825,7 @@ func (m *connectionManager) statusReconnecting() {
 func (m *connectionManager) statusNotConnected() {
 	m.setStatus(func(status *connectionstate.Status) {
 		status.State = connectionstate.NotConnected
+		status.ProviderTunnelIP = ""
 	})
 }
 
@@ -772,11 +853,22 @@ func (m *connectionManager) Cancel() {
 }
 
 func (m *connectionManager) Disconnect() error {
-	if m.Status().State == connectionstate.NotConnected {
+	m.statusLock.Lock()
+	stateWas := m.status.State
+	if stateWas == connectionstate.NotConnected {
+		m.statusLock.Unlock()
 		return ErrNoConnection
 	}
+	if stateWas == connectionstate.Disconnecting {
+		m.statusLock.Unlock()
+		return nil
+	}
+	m.status.State = connectionstate.Disconnecting
+	m.statusLock.Unlock()
 
-	m.statusDisconnecting()
+	log.Info().Msgf("Connection state: %v -> %v", stateWas, connectionstate.Disconnecting)
+	m.publishStateEvent(connectionstate.Disconnecting)
+
 	m.disconnect()
 
 	return nil
@@ -902,9 +994,14 @@ func (m *connectionManager) reconnectOnHold(state connectionstate.AppEventConnec
 }
 
 func (m *connectionManager) publishStateEvent(state connectionstate.State) {
+	sessionInfo := m.Status()
+	// avoid printing IP address in logs
+	sessionInfo.ConsumerLocation.IP = ""
+
 	m.eventBus.Publish(connectionstate.AppTopicConnectionState, connectionstate.AppEventConnectionState{
+		UUID:        m.uuid,
 		State:       state,
-		SessionInfo: m.Status(),
+		SessionInfo: sessionInfo,
 	})
 }
 
@@ -983,9 +1080,13 @@ func (m *connectionManager) Reconnect() {
 	}
 	log.Info().Msg("Waiting for previous session to cleanup")
 
+	// Capture the channel reference while holding the lock, then release the lock
+	// before waiting. This prevents a deadlock where Connect() fails and its deferred
+	// disconnect() tries to re-acquire cleanupFinishedLock.
 	m.cleanupFinishedLock.Lock()
-	defer m.cleanupFinishedLock.Unlock()
-	<-m.cleanupFinished
+	ch := m.cleanupFinished
+	m.cleanupFinishedLock.Unlock()
+	<-ch
 	err = m.Connect(m.connectOptions.ConsumerID, m.connectOptions.HermesID, m.connectOptions.ProposalLookup, m.connectOptions.Params)
 	if err != nil {
 		log.Error().Err(err).Msgf("Failed to reconnect")
@@ -996,4 +1097,49 @@ func logDisconnectError(err error) {
 	if err != nil && err != ErrNoConnection {
 		log.Error().Err(err).Msg("Disconnect error")
 	}
+}
+
+// monitorPrice disconnects the session once the per-GiB or the per-hour price
+// falls m.config.PriceDrop.Percent or more below the price the session started with.
+// It belongs to the session whose context is ctx and stops when that session ends,
+// so a check that is still running for an ended session never disconnects the next one.
+func (m *connectionManager) monitorPrice(ctx context.Context, sessionProposal proposal.PricedServiceProposal, currentPrice market.Price) {
+	t := time.NewTicker(m.config.PriceDrop.CheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			newPrice, err := m.pricer.GetCurrentPrice(sessionProposal.Location.IPType, sessionProposal.Location.Country, sessionProposal.ServiceType)
+			if err != nil {
+				log.Error().Err(err).Msg("Failed to lookup proposal")
+				continue
+			}
+			if ctx.Err() != nil {
+				// The session ended while the price was being fetched.
+				return
+			}
+
+			giBDrop := priceDropPercent(currentPrice.PricePerGiB, newPrice.PricePerGiB)
+			hourDrop := priceDropPercent(currentPrice.PricePerHour, newPrice.PricePerHour)
+			if giBDrop >= m.config.PriceDrop.Percent || hourDrop >= m.config.PriceDrop.Percent {
+				log.Info().Msgf("Price dropped significantly from %q to %q, disconnecting", currentPrice.String(), newPrice.String())
+				m.Disconnect()
+				return
+			}
+		}
+	}
+}
+
+// priceDropPercent returns how far the price fell from "from" to "to", in percent of "from".
+// It returns 0 when "from" is not positive, so a free price never counts as dropped.
+func priceDropPercent(from, to *big.Int) float64 {
+	if from == nil || to == nil || from.Sign() <= 0 {
+		return 0
+	}
+	drop := new(big.Int).Sub(from, to)
+	drop.Mul(drop, big.NewInt(100))
+	percent, _ := new(big.Float).Quo(new(big.Float).SetInt(drop), new(big.Float).SetInt(from)).Float64()
+	return percent
 }

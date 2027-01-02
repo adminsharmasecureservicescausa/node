@@ -39,9 +39,11 @@ func Test_ServiceProposal_Serialize(t *testing.T) {
 	config.Current.SetDefault(config.FlagDefaultCurrency.Name, "MYSTT")
 	sp := NewProposal("node", "mock_service", NewProposalOpts{
 		Quality: &Quality{
-			Quality:   2.0,
-			Latency:   5,
-			Bandwidth: 100,
+			Quality:    2.0,
+			Latency:    5,
+			Bandwidth:  100,
+			Uptime:     20,
+			PacketLoss: 0.5,
 		},
 		Contacts: ContactList{},
 	})
@@ -50,7 +52,7 @@ func Test_ServiceProposal_Serialize(t *testing.T) {
 	assert.Nil(t, err)
 
 	expectedJSON := `{
-      "compatibility": 2,
+      "compatibility": 3,
 	  "format": "service-proposal/v3",
 	  "service_type": "mock_service",
 	  "provider_id": "node",
@@ -59,7 +61,9 @@ func Test_ServiceProposal_Serialize(t *testing.T) {
       "quality": {
         "quality": 2.0,
         "latency": 5,
-        "bandwidth": 100
+        "bandwidth": 100,
+        "uptime": 20,
+		"packetLoss": 0.5
       },
       "contacts": []
 	}`

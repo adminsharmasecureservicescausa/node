@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/urfave/cli/v2"
@@ -80,6 +81,12 @@ var (
 	FlagBindAddress = cli.StringFlag{
 		Name:  "bind.address",
 		Usage: "IP address to bind provided services to",
+		Value: "0.0.0.0",
+	}
+	// FlagProxyBindAddress IP address to bind proxy listener to in proxy mode.
+	FlagProxyBindAddress = cli.StringFlag{
+		Name:  "proxy.bind.address",
+		Usage: "IP address to bind proxy listener to in proxy mode",
 		Value: "0.0.0.0",
 	}
 	// FlagFeedbackURL URL of Feedback API.
@@ -214,10 +221,24 @@ var (
 		Value: false,
 	}
 
+	// FlagDVPNMode allows running node in a kernelspace without establishing system-wite tunnels.
+	FlagDVPNMode = cli.BoolFlag{
+		Name:  "dvpnmode",
+		Usage: "Run in a kernelspace without establishing system-wite tunnels",
+		Value: false,
+	}
+
 	// FlagProxyMode allows running node under current user as a proxy.
 	FlagProxyMode = cli.BoolFlag{
 		Name:  "proxymode",
 		Usage: "Run as a regular user as a proxy",
+		Value: false,
+	}
+
+	// FlagUserspace allows running a node without privileged permissions.
+	FlagUserspace = cli.BoolFlag{
+		Name:  "userspace",
+		Usage: "Run a node without privileged permissions",
 		Value: false,
 	}
 
@@ -250,7 +271,7 @@ var (
 
 	// FlagDefaultCurrency sets the default currency used in node
 	FlagDefaultCurrency = cli.StringFlag{
-		Name:   "default-currency",
+		Name:   metadata.FlagNames.DefaultCurrency,
 		Usage:  "Default currency used in node and apps that depend on it",
 		Value:  metadata.DefaultNetwork.DefaultCurrency,
 		Hidden: true, // Users are not meant to touch or see this.
@@ -271,11 +292,23 @@ var (
 		Value:  time.Millisecond * 1500,
 		Hidden: true,
 	}
+	// FlagSessionHistoryRetention sets how long ended sessions are kept in the local session history.
+	FlagSessionHistoryRetention = cli.DurationFlag{
+		Name:  "session-history.retention",
+		Usage: "How long to keep ended sessions in the local session history; older ones are deleted every hour. 0 keeps them forever",
+		Value: 90 * 24 * time.Hour,
+	}
 
 	// FlagResidentCountry sets the resident country
 	FlagResidentCountry = cli.StringFlag{
 		Name:  "resident-country",
 		Usage: "set resident country. If not set initially a default country will be resolved.",
+	}
+
+	// FlagWireguardMTU sets Wireguard myst interface MTU.
+	FlagWireguardMTU = cli.IntFlag{
+		Name:  "wireguard.mtu",
+		Usage: "Wireguard interface MTU",
 	}
 )
 
@@ -295,9 +328,13 @@ func RegisterFlagsNode(flags *[]cli.Flag) error {
 	RegisterFlagsPilvytis(flags)
 	RegisterFlagsChains(flags)
 	RegisterFlagsUI(flags)
+	RegisterFlagsBlockchainNetwork(flags)
+	RegisterFlagsSSE(flags)
+	RegisterFlagsServiceQuic(flags)
 
 	*flags = append(*flags,
 		&FlagBindAddress,
+		&FlagProxyBindAddress,
 		&FlagDiscoveryType,
 		&FlagDiscoveryPingInterval,
 		&FlagDiscoveryFetchInterval,
@@ -324,7 +361,9 @@ func RegisterFlagsNode(flags *[]cli.Flag) error {
 		&FlagTequilapiPassword,
 		&FlagPProfEnable,
 		&FlagUserMode,
+		&FlagDVPNMode,
 		&FlagProxyMode,
+		&FlagUserspace,
 		&FlagVendorID,
 		&FlagLauncherVersion,
 		&FlagP2PListenPorts,
@@ -332,7 +371,9 @@ func RegisterFlagsNode(flags *[]cli.Flag) error {
 		&FlagDefaultCurrency,
 		&FlagDocsURL,
 		&FlagDNSResolutionHeadstart,
+		&FlagSessionHistoryRetention,
 		&FlagResidentCountry,
+		&FlagWireguardMTU,
 	)
 
 	return nil
@@ -352,8 +393,13 @@ func ParseFlagsNode(ctx *cli.Context) {
 	ParseFlagPilvytis(ctx)
 	ParseFlagsChains(ctx)
 	ParseFlagsUI(ctx)
+	ParseFlagsSSE(ctx)
+	// it is important to have this one at the end so it overwrites defaults correctly
+	ParseFlagsServiceQuic(ctx)
+	ParseFlagsBlockchainNetwork(ctx)
 
 	Current.ParseStringFlag(ctx, FlagBindAddress)
+	Current.ParseStringFlag(ctx, FlagProxyBindAddress)
 	Current.ParseStringSliceFlag(ctx, FlagDiscoveryType)
 	Current.ParseDurationFlag(ctx, FlagDiscoveryPingInterval)
 	Current.ParseDurationFlag(ctx, FlagDiscoveryFetchInterval)
@@ -380,7 +426,9 @@ func ParseFlagsNode(ctx *cli.Context) {
 	Current.ParseStringFlag(ctx, FlagTequilapiPassword)
 	Current.ParseBoolFlag(ctx, FlagPProfEnable)
 	Current.ParseBoolFlag(ctx, FlagUserMode)
+	Current.ParseBoolFlag(ctx, FlagDVPNMode)
 	Current.ParseBoolFlag(ctx, FlagProxyMode)
+	Current.ParseBoolFlag(ctx, FlagUserspace)
 	Current.ParseStringFlag(ctx, FlagVendorID)
 	Current.ParseStringFlag(ctx, FlagLauncherVersion)
 	Current.ParseStringFlag(ctx, FlagP2PListenPorts)
@@ -388,8 +436,10 @@ func ParseFlagsNode(ctx *cli.Context) {
 	Current.ParseStringFlag(ctx, FlagDefaultCurrency)
 	Current.ParseStringFlag(ctx, FlagDocsURL)
 	Current.ParseDurationFlag(ctx, FlagDNSResolutionHeadstart)
+	Current.ParseDurationFlag(ctx, FlagSessionHistoryRetention)
+	Current.ParseIntFlag(ctx, FlagWireguardMTU)
 
-	ValidateAddressFlags(FlagTequilapiAddress)
+	ValidateAddressFlags(FlagTequilapiAddress, FlagProxyBindAddress)
 }
 
 // ValidateAddressFlags validates given address flags for public exposure
@@ -401,4 +451,18 @@ func ValidateAddressFlags(flags ...cli.StringFlag) {
 		log.Warn().Msgf("Possible security vulnerability by flag `%s`, `%s` might be reachable from outside! "+
 			"Ensure its set to localhost or protected by firewall.", flag.Name, flag.Value)
 	}
+}
+
+// ValidateWireguardMTUFlag validates given mtu flag
+func ValidateWireguardMTUFlag() error {
+	v := Current.GetInt(FlagWireguardMTU.Name)
+	if v == 0 {
+		return nil
+	}
+	if v < 68 || v > 1500 {
+		msg := "Wireguard MTU value is out of possible range: 68..1500"
+		log.Error().Msg(msg)
+		return errors.Errorf("Flag validation error: %s", msg)
+	}
+	return nil
 }

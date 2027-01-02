@@ -23,7 +23,7 @@ import (
 	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/mysteriumnetwork/node/observer"
+	"github.com/mysteriumnetwork/payments/observer"
 	"github.com/rs/zerolog/log"
 )
 
@@ -44,10 +44,13 @@ type addressProvider interface {
 	GetMystAddress(chainID int64) (common.Address, error)
 	GetActiveHermes(chainID int64) (common.Address, error)
 	GetRegistryAddress(chainID int64) (common.Address, error)
+	GetKnownHermeses(chainID int64) ([]common.Address, error)
+	GetHermesChannelAddress(chainID int64, id, hermesAddr common.Address) (common.Address, error)
 }
 
 type observerApi interface {
-	GetHermesData(chainId int64, hermesAddress common.Address) (observer.HermesData, error)
+	GetHermeses(f *observer.HermesFilter) (observer.HermesesResponse, error)
+	GetHermesData(chainId int64, hermesAddress common.Address) (*observer.HermesResponse, error)
 }
 
 // NewHermesURLGetter creates a new instance of hermes url getter.
@@ -95,7 +98,10 @@ func (hug *HermesURLGetter) GetHermesURL(chainID int64, address common.Address) 
 
 	url, err := hug.getHermesURLBC(chainID, address)
 	if err != nil {
-		log.Err(err).Msg("failed to get hermes url from blockchain, using fallback")
+		log.Err(err).Fields(map[string]any{
+			"chain_id":  chainID,
+			"hermes_id": address.Hex(),
+		}).Msg("failed to get hermes url from blockchain, using fallback")
 		url, err = hug.getHermesURLObserver(chainID, address)
 		if err != nil {
 			return "", err

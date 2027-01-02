@@ -20,7 +20,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"math/big"
 	"os"
 	"strconv"
@@ -37,7 +36,7 @@ import (
 	"github.com/mysteriumnetwork/node/core/node"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/money"
-	"github.com/mysteriumnetwork/payments/crypto"
+	"github.com/mysteriumnetwork/payments/units"
 )
 
 func (c *cliApp) identities(args []string) (err error) {
@@ -51,8 +50,6 @@ func (c *cliApp) identities(args []string) (err error) {
 		"  " + usageUnlockIdentity,
 		"  " + usageRegisterIdentity,
 		"  " + usageSettle,
-		"  " + usageSetPayoutAddress,
-		"  " + usageGetPayoutAddress,
 		"  " + usageSetBeneficiary,
 		"  " + usageSetBeneficiaryStatus,
 		"  " + usageGetReferralCode,
@@ -60,6 +57,8 @@ func (c *cliApp) identities(args []string) (err error) {
 		"  " + usageImportIdentity,
 		"  " + usageWithdraw,
 		"  " + usageLastWithdrawal,
+		"  " + usageMigrateHermesStatus,
+		"  " + usageMigrateHermes,
 	}, "\n")
 
 	if len(args) == 0 {
@@ -85,10 +84,6 @@ func (c *cliApp) identities(args []string) (err error) {
 		return c.registerIdentity(actionArgs)
 	case "settle":
 		return c.settle(actionArgs)
-	case "set-payout-address":
-		return c.setPayoutAddress(actionArgs)
-	case "get-payout-address":
-		return c.getPayoutAddress(actionArgs)
 	case "beneficiary-set":
 		return c.setBeneficiary(actionArgs)
 	case "beneficiary-status":
@@ -103,6 +98,10 @@ func (c *cliApp) identities(args []string) (err error) {
 		return c.withdraw(actionArgs)
 	case "last-withdrawal":
 		return c.lastWithdrawal(actionArgs)
+	case "migrate-hermes":
+		return c.migrateHermes(actionArgs)
+	case "migrate-hermes-status":
+		return c.migrateHermesStatus(actionArgs)
 	default:
 		fmt.Println(usage)
 		return errUnknownSubCommand(args[0])
@@ -158,8 +157,8 @@ func (c *cliApp) getIdentity(actionArgs []string) (err error) {
 	if err != nil {
 		return err
 	}
-	clio.Info("Registration Status:", identityStatus.RegistrationStatus)
-	clio.Info("Channel address:", identityStatus.ChannelAddress)
+	clio.Info("Registration Status: ", identityStatus.RegistrationStatus)
+	clio.Info("Channel address: ", identityStatus.ChannelAddress)
 	clio.Info(fmt.Sprintf("Balance: %s MYST", identityStatus.BalanceTokens))
 	clio.Info(fmt.Sprintf("Earnings: %s", money.New(identityStatus.Earnings)))
 	clio.Info(fmt.Sprintf("Earnings total: %s", money.New(identityStatus.EarningsTotal)))
@@ -200,7 +199,7 @@ func (c *cliApp) unlockIdentity(actionArgs []string) (err error) {
 		passphrase = actionArgs[1]
 	}
 
-	clio.Info("Unlocking", address)
+	clio.Info("Unlocking ", address)
 	err = c.tequilapi.Unlock(address, passphrase)
 	if err != nil {
 		return err
@@ -302,38 +301,7 @@ func (c *cliApp) settle(args []string) (err error) {
 	}
 }
 
-const usageGetPayoutAddress = "get-payout-address <identity>"
-
-func (c *cliApp) getPayoutAddress(args []string) error {
-	if len(args) != 1 {
-		clio.Info("Usage: " + usageGetPayoutAddress)
-		return errWrongArgumentCount
-	}
-	addr, err := c.tequilapi.GetPayout(args[0])
-	if err != nil {
-		return fmt.Errorf("could not get payout address: %w", err)
-	}
-	clio.Info("Payout address: ", addr.Address)
-	return nil
-}
-
-const usageSetPayoutAddress = "set-payout-address <providerIdentity> <beneficiary>"
-
-func (c *cliApp) setPayoutAddress(args []string) error {
-	if len(args) != 2 {
-		clio.Info("Usage: " + usageSetPayoutAddress)
-		return errWrongArgumentCount
-	}
-	err := c.tequilapi.SetPayout(args[0], args[1])
-	if err != nil {
-		return fmt.Errorf("could not set payout address: %w", err)
-	}
-
-	clio.Info("Payout address set to: ", args[0])
-	return nil
-}
-
-const usageSetBeneficiary = "beneficiary-set <providerIdentity> <beneficiary>"
+const usageSetBeneficiary = "beneficiary-set <providerIdentity> <beneficiary> [hermesID]"
 
 func (c *cliApp) setBeneficiary(actionArgs []string) error {
 	if len(actionArgs) < 2 || len(actionArgs) > 3 {
@@ -343,12 +311,12 @@ func (c *cliApp) setBeneficiary(actionArgs []string) error {
 
 	address := actionArgs[0]
 	benef := actionArgs[1]
-	hermesID, err := c.config.GetHermesID()
-	if err != nil {
-		return err
+	hermesID := ""
+	if len(actionArgs) == 3 {
+		hermesID = actionArgs[2]
 	}
 
-	err = c.tequilapi.SettleWithBeneficiary(address, benef, hermesID)
+	err := c.tequilapi.SettleWithBeneficiary(address, benef, hermesID)
 	if err != nil {
 		return err
 	}
@@ -409,6 +377,9 @@ func (c *cliApp) getBeneficiaryStatus(actionArgs []string) error {
 		return fmt.Errorf("could not get beneficiary change status: %w", err)
 	}
 
+	if st.State == beneficiary.NotFound {
+		clio.Info("No last change request information")
+	}
 	clio.Info("Last change request information:")
 	clio.Info(fmt.Sprintf("Change to: %s", st.ChangeTo))
 	clio.Info(fmt.Sprintf("State: %s", st.State))
@@ -469,7 +440,7 @@ func (c *cliApp) withdraw(args []string) error {
 			return errors.New("max withdrawal amount is 99 MYST")
 		}
 
-		amount = crypto.FloatToBigMyst(amf)
+		amount = units.FloatEthToBigIntWei(amf)
 	}
 
 	clio.Info("Waiting for withdrawal to complete")
@@ -562,7 +533,10 @@ func (c *cliApp) exportIdentity(actionsArgs []string) (err error) {
 	}
 
 	clio.Success("Private key exported: ")
-	fmt.Println(string(blob))
+
+	quoted := strconv.Quote(string(blob))
+	fmt.Println(quoted[1 : len(quoted)-1])
+
 	return nil
 }
 
@@ -579,10 +553,11 @@ func (c *cliApp) importIdentity(actionsArgs []string) (err error) {
 
 	blob := []byte(key)
 	if _, err := os.Stat(key); err == nil {
-		blob, err = ioutil.ReadFile(key)
+		blob, err = os.ReadFile(key)
 		if err != nil {
 			return fmt.Errorf("can't read provided file: %s reason: %w", key, err)
 		}
+		blob = []byte(strings.ReplaceAll(string(blob), `\"`, `"`))
 	}
 
 	id, err := c.tequilapi.ImportIdentity(blob, passphrase, true)
@@ -598,7 +573,7 @@ const usageLastWithdrawal = "last-withdrawal <identity>"
 
 func (c *cliApp) lastWithdrawal(actionArgs []string) error {
 	if len(actionArgs) != 1 {
-		clio.Info("Usage: " + usageGetReferralCode)
+		clio.Info("Usage: " + usageLastWithdrawal)
 		return errWrongArgumentCount
 	}
 
@@ -625,5 +600,43 @@ func (c *cliApp) lastWithdrawal(actionArgs []string) error {
 	} else {
 		clio.Info("Error: none")
 	}
+	return nil
+}
+
+const usageMigrateHermesStatus = "migrate-hermes-status <identity>"
+
+func (c *cliApp) migrateHermesStatus(actionArgs []string) error {
+	if len(actionArgs) != 1 {
+		clio.Info("Usage: " + usageMigrateHermesStatus)
+		return errWrongArgumentCount
+	}
+
+	address := actionArgs[0]
+	response, err := c.tequilapi.MigrateHermesStatus(address)
+	if err != nil {
+		return err
+	}
+
+	clio.Info("Migration status: ", response.Status)
+
+	return nil
+}
+
+const usageMigrateHermes = "migrate-hermes <identity>"
+
+func (c *cliApp) migrateHermes(actionArgs []string) error {
+	if len(actionArgs) != 1 {
+		clio.Info("Usage: " + usageMigrateHermes)
+		return errWrongArgumentCount
+	}
+
+	address := actionArgs[0]
+	clio.Info("Migration started")
+	err := c.tequilapi.MigrateHermes(address)
+	if err != nil {
+		return err
+	}
+	clio.Info("Migration finished successfully")
+
 	return nil
 }

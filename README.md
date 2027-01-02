@@ -1,7 +1,7 @@
 # Mysterium Node - decentralized VPN built on blockchain
 
 [![Go Report Card](https://goreportcard.com/badge/github.com/mysteriumnetwork/node)](https://goreportcard.com/report/github.com/mysteriumnetwork/node)
-[![pipeline status](https://gitlab.com/mysteriumnetwork/node/badges/master/pipeline.svg)](https://gitlab.com/mysteriumnetwork/node/pipelines)
+[![Build packages](https://github.com/mysteriumnetwork/node/actions/workflows/build-packages.yml/badge.svg?branch=master)](https://github.com/mysteriumnetwork/node/actions/workflows/build-packages.yml)
 [![codecov](https://codecov.io/gh/mysteriumnetwork/node/branch/master/graph/badge.svg)](https://codecov.io/gh/mysteriumnetwork/node)
 [![GoDoc](https://godoc.org/github.com/mysteriumnetwork/node?status.svg)](http://godoc.org/github.com/mysteriumnetwork/node)
 
@@ -17,7 +17,8 @@ Currently node supports WireGuard as its underlying VPN transport.
 - [Latest release](https://github.com/mysteriumnetwork/node/releases/latest)
 - [Snapshot builds](https://github.com/mysteriumnetwork/node-builds/releases) - bleeding edge, use at your own risk
 - [Documentation](https://docs.mysterium.network/)
-- [Installation guide](https://docs.mysterium.network/for-node-runners/linux-guide)
+- [Help Center](https://help.mystnodes.com/)
+- [Installation guide](https://help.mystnodes.com/en/?q=installation)
 
 ## Installation options
 
@@ -49,13 +50,13 @@ Installation script tested on these OSes so far: _Raspbian 10_, _Debian 9_, _Deb
 
 Our docker images can be found in [Docker hub](https://hub.docker.com/r/mysteriumnetwork/myst).
 
-To run a node in a docker container you will need [docker](https://www.docker.com/). On Linux, to manage docker as a non-root user (execute commands without `sudo`), follow [postinstall guide](https://docs.docker.com/install/linux/linux-postinstall/).
+To run a node in a docker container you will need [docker](https://www.docker.com/). On Linux, to manage docker as a non-root user (execute commands without `sudo`), follow [postinstall guide](https://help.mystnodes.com/en/articles/3777670-running-a-node-as-docker-image-on-linux-host/).
 You should be able to run a node on any OS that supports docker. We have tested it on these OSes so far:
 - Debian 9
 - Debian 10
 - Ubuntu 18.04
 - Ubuntu 20.04
-- Ubuntu 21.10
+- Ubuntu 22.04
 - Yocto Linux (BalenaOS)
 
 Run node:
@@ -72,15 +73,42 @@ Access service logs:
 docker logs -f myst
 ```
 
+### Debian package automatic updates
+
+New `myst` DEB installations include `myst-updater.timer`. The timer checks the
+stable Mysterium Launchpad PPA every 6–12 hours and installs a newer authenticated
+package when one is available. The updater rejects downgrades, held packages,
+unexpected repositories, architectures, package paths, and artifact hashes. After
+installation it verifies both the installed package version and the running node's
+`/healthcheck` version.
+
+Check the updater manually without installing anything:
+
+```bash
+sudo /usr/lib/mysterium-node/myst-updater --check-only
+```
+
+Inspect its schedule and logs:
+
+```bash
+systemctl list-timers myst-updater.timer
+journalctl -u myst-updater.service
+```
+
+Automatic updates can be disabled by setting `MYST_UPDATER_ENABLED=false` in
+`/etc/default/myst-updater`. APT continues to perform the repository signature
+and package-index hash verification; the updater never enables insecure or
+unauthenticated repository modes.
+
 ### Further information
 
-More installation options are described in the [installation guide](https://docs.mysterium.network/for-node-runners/).
-For possible issues while running a node refer to our [Troubleshooting guide](https://docs.mysterium.network/troubleshooting/).
+More installation options are described in the [installation guides](https://help.mystnodes.com/en/?q=installation).
+For possible issues while running a node refer to our [Troubleshooting guides](https://help.mystnodes.com/en/collections/1992526-troubleshooting-mystnodes-help-center).
 
 ## Built With
 
 * [go](https://golang.org/) - The Go Programming Language
-* [gitlab](https://docs.gitlab.com/ce/ci/) - GitLab CI/CD
+* [github actions](https://docs.github.com/en/actions) - GitHub CI/CD
 * [docker](https://www.docker.com/what-docker) - Containerize applications
 * [openvpn](https://openvpn.net) - Solid VPN solution
 * [wireguard](https://www.wireguard.com/) - Extremely simple yet fast and modern VPN

@@ -30,8 +30,9 @@ import (
 	"github.com/rs/zerolog/log"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 
+	"github.com/mysteriumnetwork/node/config"
+	"github.com/mysteriumnetwork/node/services/wireguard/endpoint/netstack"
 	"github.com/mysteriumnetwork/node/services/wireguard/endpoint/userspace"
 	"github.com/mysteriumnetwork/node/services/wireguard/wgcfg"
 )
@@ -39,10 +40,10 @@ import (
 type client struct {
 	mu         sync.Mutex
 	Device     *device.Device
-	proxyClose func(context.Context) error
+	proxyClose func() error
 }
 
-// New create new remote WireGuard client which communicates with supervisor.
+// New create new WireGuard client which serves requests via proxy.
 func New() (*client, error) {
 	log.Debug().Msg("Creating proxy wg client")
 	return &client{}, nil
@@ -57,11 +58,16 @@ func (c *client) ConfigureDevice(cfg wgcfg.DeviceConfig) error {
 	if err != nil {
 		return fmt.Errorf("could not parse local addr: %w", err)
 	}
+	if len(cfg.DNS) == 0 {
+		return fmt.Errorf("DNS addr list is empty")
+	}
 	dnsAddr, err := netip.ParseAddr(cfg.DNS[0])
 	if err != nil {
 		return fmt.Errorf("could not parse DNS addr: %w", err)
 	}
-	tunnel, tnet, err := netstack.CreateNetTUN([]netip.Addr{localAddr}, []netip.Addr{dnsAddr}, device.DefaultMTU)
+	mtu := effectiveMTU(cfg.MTU)
+	log.Info().Int("mtu", mtu).Msg("Creating proxy-mode WireGuard netstack")
+	tunnel, tnet, err := netstack.CreateNetTUN([]netip.Addr{localAddr}, []netip.Addr{dnsAddr}, mtu)
 	if err != nil {
 		return fmt.Errorf("failed to create netstack device %s: %w", cfg.IfaceName, err)
 	}
@@ -90,6 +96,13 @@ func (c *client) ConfigureDevice(cfg wgcfg.DeviceConfig) error {
 	return nil
 }
 
+func effectiveMTU(configured int) int {
+	if configured > 0 {
+		return configured
+	}
+	return device.DefaultMTU
+}
+
 func (c *client) DestroyDevice(iface string) error {
 	return c.Close()
 }
@@ -101,7 +114,7 @@ func (c *client) PeerStats(iface string) (wgcfg.Stats, error) {
 	}
 
 	stats, statErr := userspace.ParseDevicePeerStats(deviceState)
-	if err != nil {
+	if statErr != nil {
 		err = statErr
 		log.Warn().Err(err).Msg("Failed to parse device stats, will try again")
 	} else {
@@ -116,13 +129,14 @@ func (c *client) Close() (err error) {
 	defer c.mu.Unlock()
 
 	if c.proxyClose != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		c.proxyClose(ctx)
+		c.proxyClose()
 	}
+
 	if c.Device != nil {
-		c.Device.Down()
-		c.Device.Close()
+		go func() {
+			time.Sleep(2 * time.Minute)
+			c.Device.Close()
+		}()
 	}
 	return nil
 }
@@ -131,8 +145,13 @@ func (c *client) Proxy(tnet *netstack.Net, proxyPort int) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	bind := fmt.Sprintf(":%d", proxyPort)
+	if addr := config.GetString(config.FlagProxyBindAddress); addr != "" {
+		bind = addr + bind
+	}
+
 	server := http.Server{
-		Addr:              fmt.Sprintf(":%d", proxyPort),
+		Addr:              bind,
 		Handler:           newProxyHandler(60*time.Second, tnet),
 		ReadTimeout:       0,
 		ReadHeaderTimeout: 0,
@@ -140,8 +159,14 @@ func (c *client) Proxy(tnet *netstack.Net, proxyPort int) error {
 		IdleTimeout:       0,
 	}
 
-	log.Info().Msgf("Starting proxy server at :%d ...", proxyPort)
-	c.proxyClose = server.Shutdown
+	log.Info().Msgf("Starting proxy server at %s ...", bind)
+	c.proxyClose = func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		server.Shutdown(ctx)
+
+		return server.Close()
+	}
 
 	go func() {
 		err := server.ListenAndServe()

@@ -27,10 +27,17 @@ import (
 
 	"github.com/mysteriumnetwork/node/core/location/locationstate"
 	"github.com/mysteriumnetwork/node/core/policy"
+	"github.com/mysteriumnetwork/node/core/policy/localcopy"
 	"github.com/mysteriumnetwork/node/core/service/servicestate"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/market"
 	"github.com/mysteriumnetwork/node/p2p"
+	"github.com/mysteriumnetwork/node/services/datatransfer"
+	"github.com/mysteriumnetwork/node/services/dvpn"
+	"github.com/mysteriumnetwork/node/services/monitoring"
+	"github.com/mysteriumnetwork/node/services/quic"
+	"github.com/mysteriumnetwork/node/services/scraping"
+	"github.com/mysteriumnetwork/node/services/wireguard"
 	"github.com/mysteriumnetwork/node/session/connectivity"
 	"github.com/mysteriumnetwork/node/utils/netutil"
 	"github.com/mysteriumnetwork/node/utils/reftracker"
@@ -56,6 +63,12 @@ type Service interface {
 	ConfigProvider
 }
 
+// Preparer is a service with startup steps that can fail. Start takes them before it announces the service, so that
+// the caller gets the error.
+type Preparer interface {
+	Prepare(instance *Instance) error
+}
+
 // DiscoveryFactory initiates instance which is able announce service discoverability
 type DiscoveryFactory func() Discovery
 
@@ -79,7 +92,8 @@ func NewManager(
 	serviceRegistry *Registry,
 	discoveryFactory DiscoveryFactory,
 	eventPublisher Publisher,
-	policyOracle *policy.Oracle,
+	policyOracle *localcopy.Oracle,
+	policyProvider policy.Provider,
 	p2pListener p2p.Listener,
 	sessionManager func(service *Instance, channel p2p.Channel) *SessionManager,
 	statusStorage connectivity.StatusStorage,
@@ -91,6 +105,7 @@ func NewManager(
 		discoveryFactory: discoveryFactory,
 		eventPublisher:   eventPublisher,
 		policyOracle:     policyOracle,
+		policyProvider:   policyProvider,
 		p2pListener:      p2pListener,
 		sessionManager:   sessionManager,
 		statusStorage:    statusStorage,
@@ -105,7 +120,8 @@ type Manager struct {
 
 	discoveryFactory DiscoveryFactory
 	eventPublisher   Publisher
-	policyOracle     *policy.Oracle
+	policyOracle     *localcopy.Oracle
+	policyProvider   policy.Provider
 
 	p2pListener    p2p.Listener
 	sessionManager func(service *Instance, channel p2p.Channel) *SessionManager
@@ -128,14 +144,19 @@ func (manager *Manager) Start(providerID identity.Identity, serviceType string, 
 		return id, err
 	}
 
-	policyRules := policy.NewRepository()
-	var accessPolicies []market.AccessPolicy
-	if len(policyIDs) > 0 {
-		accessPolicies = manager.policyOracle.Policies(policyIDs)
-		if err = manager.policyOracle.SubscribePolicies(accessPolicies, policyRules); err != nil {
-			log.Warn().Err(err).Msg("Can't find given access policies")
-			return id, ErrUnsupportedAccessPolicy
+	accessPolicies := manager.policyOracle.Policies(policyIDs)
+	var policyProvider policy.Provider
+	if len(policyIDs) == 1 && policyIDs[0] == "mysterium" {
+		policyProvider = manager.policyProvider
+	} else {
+		policyRules := localcopy.NewRepository()
+		if len(policyIDs) > 0 {
+			if err = manager.policyOracle.SubscribePolicies(accessPolicies, policyRules); err != nil {
+				log.Warn().Err(err).Msg("Can't find given access policyOracle")
+				return id, ErrUnsupportedAccessPolicy
+			}
 		}
+		policyProvider = policyRules
 	}
 
 	location, err := manager.location.DetectLocation()
@@ -164,13 +185,17 @@ func (manager *Manager) Start(providerID identity.Identity, serviceType string, 
 		Options:        options,
 		service:        service,
 		Proposal:       proposal,
-		policies:       policyRules,
+		policyProvider: policyProvider,
 		discovery:      discovery,
 		eventPublisher: manager.eventPublisher,
 		location:       manager.location,
 	}
 
-	discovery.Start(providerID, instance.proposalWithCurrentLocation)
+	if preparer, ok := service.(Preparer); ok {
+		if err := preparer.Prepare(instance); err != nil {
+			return id, err
+		}
+	}
 
 	channelHandlers := func(ch p2p.Channel) {
 		chID := "channel:" + ch.ID()
@@ -189,14 +214,21 @@ func (manager *Manager) Start(providerID identity.Identity, serviceType string, 
 	}
 	stopP2PListener, err := manager.p2pListener.Listen(providerID, serviceType, channelHandlers)
 	if err != nil {
+		if stopErr := service.Stop(); stopErr != nil {
+			log.Error().Err(stopErr).Msg("Service stop failed")
+		}
 		return id, fmt.Errorf("could not subscribe to p2p channels: %w", err)
 	}
 
+	// Announced only now, as an announcement that is still being sent could not be withdrawn after an error.
+	discovery.Start(providerID, instance.proposalWithCurrentLocation)
+
 	manager.servicePool.Add(instance)
 
-	go func() {
-		instance.setState(servicestate.Running)
+	// Set before returning, so that a stop right after the start does not miss this service.
+	instance.setState(servicestate.Running)
 
+	go func() {
 		serveErr := service.Serve(instance)
 		if serveErr != nil {
 			log.Error().Err(serveErr).Msg("Service serve failed")
@@ -225,9 +257,40 @@ func generateID() (ID, error) {
 	return ID(uid.String()), nil
 }
 
-// List returns array of running service instances.
-func (manager *Manager) List() map[ID]*Instance {
-	return manager.servicePool.List()
+// List returns array of service instances.
+func (manager *Manager) List(includeAll bool) []*Instance {
+	runningInstances := manager.servicePool.List()
+	if !includeAll {
+		return runningInstances
+	}
+
+	added := map[string]bool{
+		wireguard.ServiceType:    false,
+		scraping.ServiceType:     false,
+		quic.ServiceType:         false,
+		datatransfer.ServiceType: false,
+		dvpn.ServiceType:         false,
+		monitoring.ServiceType:   false,
+	}
+
+	result := make([]*Instance, 0, len(added))
+	for _, instance := range runningInstances {
+		result = append(result, instance)
+		added[instance.Type] = true
+	}
+
+	for serviceType, alreadyAdded := range added {
+		if alreadyAdded {
+			continue
+		}
+
+		result = append(result, &Instance{
+			Type:  serviceType,
+			state: servicestate.NotRunning,
+		})
+	}
+
+	return result
 }
 
 // Kill stops all services.
@@ -237,6 +300,13 @@ func (manager *Manager) Kill() error {
 
 // Stop stops the service.
 func (manager *Manager) Stop(id ID) error {
+	instance := manager.servicePool.Instance(id)
+	if instance == nil {
+		return ErrNoSuchInstance
+	}
+	if instance.Type == monitoring.ServiceType {
+		return fmt.Errorf("%s service cannot be stopped", monitoring.ServiceType)
+	}
 	err := manager.servicePool.Stop(id)
 	if err != nil {
 		return err

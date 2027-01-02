@@ -18,7 +18,6 @@
 package ui
 
 import (
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -26,7 +25,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mysteriumnetwork/node/tequilapi/tequil"
+
 	"github.com/gin-gonic/gin"
+	"github.com/rs/zerolog/log"
 
 	"github.com/mysteriumnetwork/node/core/auth"
 )
@@ -48,7 +50,7 @@ func buildReverseProxy(tequilapiAddress string, tequilapiPort int) *httputil.Rev
 		Director: func(req *http.Request) {
 			req.URL.Scheme = "http"
 			req.URL.Host = tequilapiAddress + ":" + strconv.Itoa(tequilapiPort)
-			req.URL.Path = strings.Replace(req.URL.Path, tequilapiUrlPrefix, "", 1)
+			req.URL.Path = strings.Replace(req.URL.Path, tequil.TequilapiURLPrefix, "", 1)
 			req.URL.Path = strings.TrimRight(req.URL.Path, "/")
 			req.Header.Del("Origin")
 			req.Host = "127.0.0.1" + ":" + strconv.Itoa(tequilapiPort)
@@ -74,14 +76,14 @@ func ReverseTequilapiProxy(tequilapiAddress string, tequilapiPort int, authentic
 	proxy := buildReverseProxy(tequilapiAddress, tequilapiPort)
 
 	return func(c *gin.Context) {
-		// skip non Tequilapi routes
-		if !isTequilapiURL(c.Request.URL.Path) {
+		// skip non reverse proxy routes
+		if !tequil.IsReverseProxyRoute(c.Request.URL.Path) {
 			return
 		}
 
 		// authenticate all but the authentication routes
-		if isTequilapiProtectedUrl(c.Request.URL.Path) {
-			authToken, err := parseToken(c)
+		if tequil.IsProtectedRoute(c.Request.URL.Path) {
+			authToken, err := auth.TokenFromContext(c)
 			if err != nil {
 				c.AbortWithStatus(http.StatusBadRequest)
 				return
@@ -91,6 +93,8 @@ func ReverseTequilapiProxy(tequilapiAddress string, tequilapiPort int, authentic
 				c.AbortWithStatus(http.StatusUnauthorized)
 				return
 			}
+
+			renewSession(c, authenticator, authToken)
 		}
 
 		defer func() {
@@ -108,56 +112,19 @@ func ReverseTequilapiProxy(tequilapiAddress string, tequilapiPort int, authentic
 	}
 }
 
-func parseToken(c *gin.Context) (string, error) {
-	// authenticate from header
-	token, err := parseHeaderToken(c)
+// renewSession keeps a browser logged in while it is in use. Clients which send the token in a header renew it themselves.
+func renewSession(c *gin.Context, authenticator jwtAuthenticator, token string) {
+	// Logout and password change set the cookie on their own.
+	if c.GetHeader("Authorization") != "" || strings.HasPrefix(c.Request.URL.Path, tequil.TequilapiURLPrefix+"/auth/") {
+		return
+	}
+
+	renewed, err := authenticator.RenewToken(token)
 	if err != nil {
-		return "", err
+		log.Warn().Err(err).Msg("Failed to renew the login session")
+		return
 	}
-	if token != "" {
-		return token, nil
+	if renewed != nil {
+		http.SetCookie(c.Writer, renewed.Cookie())
 	}
-
-	// authenticate from cookie
-	return parseCookieToken(c)
-}
-
-func parseCookieToken(c *gin.Context) (string, error) {
-	token, err := c.Cookie(auth.JWTCookieName)
-	if err == http.ErrNoCookie {
-		// No error, just no token
-		return "", nil
-	}
-	return token, nil
-}
-
-func parseHeaderToken(c *gin.Context) (string, error) {
-	authHeader := c.GetHeader("Authorization")
-	if authHeader == "" {
-		return "", nil // No error, just no token
-	}
-
-	authHeaderParts := strings.Fields(authHeader)
-	if len(authHeaderParts) != 2 || strings.ToLower(authHeaderParts[0]) != "bearer" {
-		return "", errors.New(`authorization header format must be: "Bearer {token}"`)
-	}
-
-	return authHeaderParts[1], nil
-}
-
-func isTequilapiURL(url string, endpoints ...string) bool {
-	return strings.Contains(url, tequilapiUrlPrefix+strings.Join(endpoints, ""))
-}
-
-func isTequilapiProtectedUrl(url string) bool {
-	if isTequilapiURL(url, "/auth/authenticate") {
-		return false
-	}
-	if isTequilapiURL(url, "/auth/login") {
-		return false
-	}
-	if isTequilapiURL(url, "/healthcheck") {
-		return false
-	}
-	return true
 }

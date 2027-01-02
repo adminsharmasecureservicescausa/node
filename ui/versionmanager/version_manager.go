@@ -22,12 +22,11 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"time"
 
-	godvpnweb "github.com/mysteriumnetwork/go-dvpn-web"
+	godvpnweb "github.com/mysteriumnetwork/go-dvpn-web/v3"
 	"github.com/mysteriumnetwork/node/requests"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
@@ -72,7 +71,7 @@ func NewVersionManager(
 func (vm *VersionManager) ListLocalVersions() ([]LocalVersion, error) {
 	var versions = make([]LocalVersion, 0)
 
-	files, err := ioutil.ReadDir(vm.versionConfig.uiDir())
+	files, err := os.ReadDir(vm.versionConfig.uiDir())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return versions, nil

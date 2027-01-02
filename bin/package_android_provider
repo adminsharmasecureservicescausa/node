@@ -1,0 +1,24 @@
+#!/bin/bash
+
+###########################################################################
+# Packaging script which creates Android AAR (Android Archive).
+#
+# Usage:
+#> bin/package_android_provider
+
+set -e
+
+source bin/helpers/output.sh
+source bin/helpers/functions.sh
+
+OUT_FILENAME_AAR="build/package/provider-mobile-node-${BUILD_VERSION}.aar"
+
+gomobile_bind_android "$OUT_FILENAME_AAR" "android mobile_provider"
+
+if [[ -f $OUT_FILENAME_AAR ]]; then
+    print_success "Android package ${OUT_FILENAME_AAR} build complete!"
+    exit 0
+fi
+
+print_error "Failed to build Android package."
+exit 1

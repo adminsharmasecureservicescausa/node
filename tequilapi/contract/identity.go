@@ -162,6 +162,8 @@ type IdentityRegisterRequest struct {
 	ReferralToken *string `json:"referral_token,omitempty"`
 	// Beneficiary: beneficiary to set during registration. Optional.
 	Beneficiary string `json:"beneficiary,omitempty"`
+	// Fee: an agreed amount to pay for registration
+	Fee *big.Int `json:"fee"`
 }
 
 // IdentityRegistrationResponse represents registration status and needed data for registering of given identity
@@ -180,7 +182,7 @@ type IdentityBeneficiaryResponse struct {
 }
 
 // IdentityImportRequest is received in identity import endpoint.
-//swagger:model IdentityImportRequest
+// swagger:model IdentityImportRequest
 type IdentityImportRequest struct {
 	Data              []byte `json:"data"`
 	CurrentPassphrase string `json:"current_passphrase,omitempty"`
@@ -200,4 +202,50 @@ func (i *IdentityImportRequest) Validate() *apierror.APIError {
 		v.Required("data")
 	}
 	return v.Err()
+}
+
+// IdentityExportRequest is received in identity export endpoint.
+// swagger:model IdentityExportRequestDTO
+type IdentityExportRequest struct {
+	Identity      string `json:"identity,omitempty"`
+	NewPassphrase string `json:"newpassphrase,omitempty"`
+}
+
+// Validate validates the Export request.
+func (i *IdentityExportRequest) Validate() *apierror.APIError {
+	v := apierror.NewValidator()
+	if len(i.NewPassphrase) == 0 {
+		v.Required("newpassphrase")
+	}
+	return v.Err()
+}
+
+// borrowed from github.com/ethereum/go-ethereum@v1.10.17/accounts/keystore/key.go
+
+// EncryptedKeyJSON represents response to IdentityExportRequest.
+// swagger:model IdentityExportResponseDTO
+type EncryptedKeyJSON struct {
+	Address string     `json:"address"`
+	Crypto  cryptoJSON `json:"crypto"`
+	Id      string     `json:"id"`
+	Version int        `json:"version"`
+}
+
+type cryptoJSON struct {
+	Cipher       string                 `json:"cipher"`
+	CipherText   string                 `json:"ciphertext"`
+	CipherParams cipherparamsJSON       `json:"cipherparams"`
+	KDF          string                 `json:"kdf"`
+	KDFParams    map[string]interface{} `json:"kdfparams"`
+	MAC          string                 `json:"mac"`
+}
+
+type cipherparamsJSON struct {
+	IV string `json:"iv"`
+}
+
+// BeneficiaryAddressRequest address of the beneficiary
+// swagger:model BeneficiaryAddressRequest
+type BeneficiaryAddressRequest struct {
+	Address string `json:"address"`
 }

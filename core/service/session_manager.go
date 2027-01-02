@@ -23,7 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -93,7 +93,7 @@ func DefaultConfig() Config {
 
 // ConfigProvider is able to handle config negotiations
 type ConfigProvider interface {
-	ProvideConfig(sessionID string, sessionConfig json.RawMessage, conn *net.UDPConn) (*ConfigParams, error)
+	ProvideConfig(sessionID string, sessionConfig json.RawMessage, conn p2p.ServiceConn) (*ConfigParams, error)
 }
 
 // DestroyCallback cleanups session
@@ -112,7 +112,7 @@ type PaymentEngineFactory func(providerID, consumerID identity.Identity, chainID
 
 // PriceValidator allows to validate prices against those in discovery.
 type PriceValidator interface {
-	IsPriceValid(in market.Price, nodeType string, country string) bool
+	IsPriceValid(in market.Price, nodeType string, country string, serviceType string) bool
 }
 
 // PaymentEngine is responsible for interacting with the consumer in regard to payments.
@@ -169,6 +169,18 @@ func (manager *SessionManager) Start(request *pb.SessionRequest) (_ pb.SessionRe
 		return pb.SessionResponse{}, fmt.Errorf("cannot create new session: %w", err)
 	}
 
+	prices := manager.remapPricing(request.Consumer.Pricing)
+
+	var validationError error
+	validationWG := sync.WaitGroup{}
+	validationWG.Add(1)
+	go func() {
+		trace := session.tracer.StartStage("Provider session validation")
+		validationError = manager.validateSession(session, prices)
+		session.tracer.EndStage(trace)
+		validationWG.Done()
+	}()
+
 	rt := reftracker.Singleton()
 	chID := "channel:" + manager.channel.ID()
 
@@ -196,11 +208,15 @@ func (manager *SessionManager) Start(request *pb.SessionRequest) (_ pb.SessionRe
 		log.Debug().Msgf("Provider connection trace: %s", traceResult)
 	}()
 
-	prices := manager.remapPricing(request.Consumer.Pricing)
+	validationWG.Wait()
+	if validationError != nil {
+		return pb.SessionResponse{}, validationError
+	}
 
 	if err = manager.startSession(session, prices); err != nil {
 		return pb.SessionResponse{}, err
 	}
+
 	if err = manager.paymentLoop(session, prices); err != nil {
 		return pb.SessionResponse{}, err
 	}
@@ -208,8 +224,8 @@ func (manager *SessionManager) Start(request *pb.SessionRequest) (_ pb.SessionRe
 	return manager.providerService(session, manager.channel)
 }
 
-func (manager *SessionManager) validatePrice(in market.Price, nodeType, country string) error {
-	if !manager.priceValidator.IsPriceValid(in, nodeType, country) {
+func (manager *SessionManager) validatePrice(in market.Price, nodeType, country, serviceType string) error {
+	if !manager.priceValidator.IsPriceValid(in, nodeType, country, serviceType) {
 		return errors.New("consumer asking for invalid price")
 	}
 
@@ -249,10 +265,6 @@ func (manager *SessionManager) startSession(session *Session, prices market.Pric
 	trace := session.tracer.StartStage("Provider session create (start)")
 	defer session.tracer.EndStage(trace)
 
-	if err := manager.validateSession(session, prices); err != nil {
-		return err
-	}
-
 	manager.clearStaleSession(session.ConsumerID, manager.service.Type)
 
 	manager.sessionStorage.Add(session)
@@ -267,11 +279,21 @@ func (manager *SessionManager) startSession(session *Session, prices market.Pric
 }
 
 func (manager *SessionManager) validateSession(session *Session, prices market.Price) error {
-	if !manager.service.Policies().IsIdentityAllowed(session.ConsumerID) {
+	if !manager.service.PolicyProvider().IsIdentityAllowed(session.ConsumerID) {
 		return fmt.Errorf("consumer identity is not allowed: %s", session.ConsumerID.Address)
 	}
 
-	return manager.validatePrice(prices, manager.service.Proposal.Location.IPType, manager.service.Proposal.Location.Country)
+	serviceType := manager.service.Proposal.ServiceType
+	if err := manager.validatePrice(prices, manager.service.Proposal.Location.IPType, manager.service.Proposal.Location.Country, serviceType); err != nil {
+		log.Warn().
+			Str("consumer", session.ConsumerID.Address).
+			Str("service", serviceType).
+			Str("price", prices.String()).
+			Msg("Session price not listed by discovery, refused")
+		return err
+	}
+
+	return nil
 }
 
 func (manager *SessionManager) clearStaleSession(consumerID identity.Identity, serviceType string) {
@@ -374,6 +396,17 @@ func (manager *SessionManager) keepAliveLoop(sess *Session, channel p2p.Channel)
 		}
 
 		log.Debug().Msgf("Received p2p keepalive ping with SessionID=%s from %s", ping.SessionID, c.PeerID().ToCommonAddress())
+		if ping.SessionID != "" {
+			s, found := manager.sessionStorage.Find(session.ID(ping.SessionID))
+			if !found || s.ConsumerID != c.PeerID() {
+				return c.Error(fmt.Errorf("session %s is not active", ping.SessionID))
+			}
+			select {
+			case <-s.Done():
+				return c.Error(fmt.Errorf("session %s is not active", ping.SessionID))
+			default:
+			}
+		}
 		return c.OK()
 	})
 

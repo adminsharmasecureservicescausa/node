@@ -38,7 +38,6 @@ import (
 
 	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/core/beneficiary"
-	"github.com/mysteriumnetwork/node/core/payout"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/identity/registry"
 	"github.com/mysteriumnetwork/node/pilvytis"
@@ -49,6 +48,7 @@ import (
 
 // Transactor represents interface to Transactor service
 type Transactor interface {
+	FetchCombinedFees(chainID int64) (registry.CombinedFeesResponse, error)
 	FetchRegistrationFees(chainID int64) (registry.FeesResponse, error)
 	FetchSettleFees(chainID int64) (registry.FeesResponse, error)
 	FetchStakeDecreaseFee(chainID int64) (registry.FeesResponse, error)
@@ -56,11 +56,14 @@ type Transactor interface {
 	DecreaseStake(id string, chainID int64, amount, transactorFee *big.Int) error
 	GetFreeRegistrationEligibility(identity identity.Identity) (bool, error)
 	GetFreeProviderRegistrationEligibility() (bool, error)
+	OpenChannel(chainID int64, id, hermesID, registryAddress string) error
+	ChannelStatus(chainID int64, id, hermesID, registryAddress string) (registry.ChannelStatusResponse, error)
 }
 
 // promiseSettler settles the given promises
 type promiseSettler interface {
 	ForceSettle(chainID int64, providerID identity.Identity, hermesID ...common.Address) error
+	ForceSettleAsync(chainID int64, providerID identity.Identity, hermesID ...common.Address) error
 	SettleIntoStake(chainID int64, providerID identity.Identity, hermesID ...common.Address) error
 	GetHermesFee(chainID int64, id common.Address) (uint16, error)
 	Withdraw(fromChainID int64, toChainID int64, providerID identity.Identity, hermesID, beneficiary common.Address, amount *big.Int) error
@@ -68,10 +71,12 @@ type promiseSettler interface {
 
 type addressProvider interface {
 	GetActiveHermes(chainID int64) (common.Address, error)
+	GetKnownHermeses(chainID int64) ([]common.Address, error)
+	GetHermesChannelAddress(chainID int64, id, hermesAddr common.Address) (common.Address, error)
 }
 
 type beneficiarySaver interface {
-	SettleAndSaveBeneficiary(id identity.Identity, hermesID, beneficiary common.Address) error
+	SettleAndSaveBeneficiary(id identity.Identity, hermeses []common.Address, beneficiary common.Address) error
 	CleanupAndGetChangeStatus(id identity.Identity, currentBeneficiary string) (*beneficiary.ChangeStatus, error)
 }
 
@@ -90,7 +95,6 @@ type transactorEndpoint struct {
 	promiseSettler            promiseSettler
 	settlementHistoryProvider settlementHistoryProvider
 	addressProvider           addressProvider
-	addressStorage            *payout.AddressStorage
 	bprovider                 beneficiaryProvider
 	bhandler                  beneficiarySaver
 	pilvytis                  pilvytisApi
@@ -119,19 +123,71 @@ func NewTransactorEndpoint(
 	}
 }
 
+// swagger:operation GET /v2/transactor/fees CombinedFeesResponse
+//
+//	---
+//	summary: Returns fees
+//	description: Returns fees applied by Transactor
+//	responses:
+//	  200:
+//	    description: Fees applied by Transactor
+//	    schema:
+//	      "$ref": "#/definitions/CombinedFeesResponse"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+func (te *transactorEndpoint) TransactorFeesV2(c *gin.Context) {
+	chainID := config.GetInt64(config.FlagChainID)
+	if qcid, err := cast.ToInt64E(c.Query("chain_id")); err == nil {
+		chainID = qcid
+	}
+
+	fees, err := te.transactor.FetchCombinedFees(chainID)
+	if err != nil {
+		utils.ForwardError(c, err, apierror.Internal("Failed to fetch fees", contract.ErrCodeTransactorFetchFees))
+		return
+	}
+
+	hermes, err := te.addressProvider.GetActiveHermes(chainID)
+	if err != nil {
+		c.Error(apierror.Internal("Failed to get active hermes", contract.ErrCodeActiveHermes))
+		return
+	}
+
+	hermesFeePerMyriad, err := te.promiseSettler.GetHermesFee(chainID, hermes)
+	if err != nil {
+		c.Error(apierror.Internal("Could not get hermes fee: "+err.Error(), contract.ErrCodeHermesFee))
+		return
+	}
+
+	hermesPercent := decimal.NewFromInt(int64(hermesFeePerMyriad)).Div(decimal.NewFromInt(10000))
+	f := contract.CombinedFeesResponse{
+		Current:    contract.NewTransactorFees(&fees.Current),
+		Last:       contract.NewTransactorFees(&fees.Last),
+		ServerTime: fees.ServerTime,
+
+		HermesPercent: hermesPercent.StringFixed(4),
+	}
+
+	utils.WriteAsJSON(f, c.Writer)
+}
+
 // swagger:operation GET /transactor/fees FeesDTO
-// ---
-// summary: Returns fees
-// description: Returns fees applied by Transactor
-// responses:
-//   200:
-//     description: Fees applied by Transactor
-//     schema:
-//       "$ref": "#/definitions/FeesDTO"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Returns fees
+//	deprecated: true
+//	description: Returns fees applied by Transactor
+//	responses:
+//	  200:
+//	    description: Fees applied by Transactor
+//	    schema:
+//	      "$ref": "#/definitions/FeesDTO"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) TransactorFees(c *gin.Context) {
 	chainID := config.GetInt64(config.FlagChainID)
 	if qcid, err := cast.ToInt64E(c.Query("chain_id")); err == nil {
@@ -140,16 +196,17 @@ func (te *transactorEndpoint) TransactorFees(c *gin.Context) {
 
 	registrationFees, err := te.transactor.FetchRegistrationFees(chainID)
 	if err != nil {
-		c.Error(err)
+		utils.ForwardError(c, err, apierror.Internal("Failed to fetch fees", contract.ErrCodeTransactorFetchFees))
+		return
 	}
 	settlementFees, err := te.transactor.FetchSettleFees(chainID)
 	if err != nil {
-		c.Error(err)
+		utils.ForwardError(c, err, apierror.Internal("Failed to fetch fees", contract.ErrCodeTransactorFetchFees))
 		return
 	}
 	decreaseStakeFees, err := te.transactor.FetchStakeDecreaseFee(chainID)
 	if err != nil {
-		c.Error(err)
+		utils.ForwardError(c, err, apierror.Internal("Failed to fetch fees", contract.ErrCodeTransactorFetchFees))
 		return
 	}
 
@@ -181,64 +238,58 @@ func (te *transactorEndpoint) TransactorFees(c *gin.Context) {
 }
 
 // swagger:operation POST /transactor/settle/sync SettleSync
-// ---
-// summary: Forces the settlement of promises for the given provider and hermes
-// description: Forces a settlement for the hermes promises and blocks until the settlement is complete.
-// parameters:
-// - in: body
-//   name: body
-//   description: Settle request
-//   schema:
-//     $ref: "#/definitions/SettleRequestDTO"
-// responses:
-//   202:
-//     description: Settle request accepted
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Forces the settlement of promises for the given provider and hermes
+//	description: Forces a settlement for the hermes promises and blocks until the settlement is complete.
+//	parameters:
+//	- in: body
+//	  name: body
+//	  description: Settle request
+//	  schema:
+//	    $ref: "#/definitions/SettleRequestDTO"
+//	responses:
+//	  202:
+//	    description: Settle request accepted
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) SettleSync(c *gin.Context) {
 	err := te.settle(c.Request, te.promiseSettler.ForceSettle)
 	if err != nil {
 		log.Err(err).Msg("Settle failed")
-		c.Error(apierror.Internal("Could not settle sync: "+err.Error(), contract.ErrCodeHermesSettle))
+		utils.ForwardError(c, err, apierror.Internal("Could not force settle", contract.ErrCodeHermesSettle))
 		return
 	}
 	c.Status(http.StatusOK)
 }
 
 // swagger:operation POST /transactor/settle/async SettleAsync
-// ---
-// summary: forces the settlement of promises for the given provider and hermes
-// description: Forces a settlement for the hermes promises. Does not wait for completion.
-// parameters:
-// - in: body
-//   name: body
-//   description: Settle request
-//   schema:
-//     $ref: "#/definitions/SettleRequestDTO"
-// responses:
-//   202:
-//     description: Settle request accepted
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: forces the settlement of promises for the given provider and hermes
+//	description: Forces a settlement for the hermes promises. Does not wait for completion.
+//	parameters:
+//	- in: body
+//	  name: body
+//	  description: Settle request
+//	  schema:
+//	    $ref: "#/definitions/SettleRequestDTO"
+//	responses:
+//	  202:
+//	    description: Settle request accepted
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) SettleAsync(c *gin.Context) {
-	err := te.settle(c.Request, func(chainID int64, provider identity.Identity, hermes ...common.Address) error {
-		go func() {
-			err := te.promiseSettler.ForceSettle(chainID, provider, hermes...)
-			if err != nil {
-				log.Error().Err(err).Msgf("Could not settle provider(%q) promises", provider.Address)
-			}
-		}()
-		return nil
-	})
+	err := te.settle(c.Request, te.promiseSettler.ForceSettleAsync)
 	if err != nil {
-		c.Error(apierror.Internal("Could not settle async: "+err.Error(), contract.ErrCodeHermesSettleAsync))
+		log.Err(err).Msg("Settle async failed")
+		utils.ForwardError(c, err, apierror.Internal("Failed to force settle async", contract.ErrCodeHermesSettleAsync))
 		return
 	}
-
 	c.Status(http.StatusAccepted)
 }
 
@@ -264,41 +315,42 @@ func (te *transactorEndpoint) settle(request *http.Request, settler func(int64, 
 	}
 
 	chainID := config.GetInt64(config.FlagChainID)
-	return errors.Wrap(settler(chainID, identity.FromAddress(req.ProviderID), hermesIDs...), "settling failed")
+	return settler(chainID, identity.FromAddress(req.ProviderID), hermesIDs...)
 }
 
 // swagger:operation POST /identities/{id}/register Identity RegisterIdentity
-// ---
-// summary: Registers identity
-// description: Registers identity on Mysterium Network smart contracts using Transactor
-// parameters:
-// - name: id
-//   in: path
-//   description: Identity address to register
-//   type: string
-//   required: true
-// - in: body
-//   name: body
-//   description: all body parameters a optional
-//   schema:
-//     $ref: "#/definitions/IdentityRegisterRequestDTO"
-// responses:
-//   200:
-//     description: Identity registered.
-//   202:
-//     description: Identity registration accepted and will be processed.
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   422:
-//     description: Unable to process the request at this point
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Registers identity
+//	description: Registers identity on Mysterium Network smart contracts using Transactor
+//	parameters:
+//	- name: id
+//	  in: path
+//	  description: Identity address to register
+//	  type: string
+//	  required: true
+//	- in: body
+//	  name: body
+//	  description: all body parameters a optional
+//	  schema:
+//	    $ref: "#/definitions/IdentityRegisterRequestDTO"
+//	responses:
+//	  200:
+//	    description: Identity registered.
+//	  202:
+//	    description: Identity registration accepted and will be processed.
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  422:
+//	    description: Unable to process the request at this point
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) RegisterIdentity(c *gin.Context) {
 	id := identity.FromAddress(c.Param("id"))
 	chainID := config.GetInt64(config.FlagChainID)
@@ -329,19 +381,23 @@ func (te *transactorEndpoint) RegisterIdentity(c *gin.Context) {
 
 	regFee := big.NewInt(0)
 	if !te.canRegisterForFree(req, id) {
-		rf, err := te.transactor.FetchRegistrationFees(chainID)
-		if err != nil {
-			c.Error(err)
-			return
-		}
+		if req.Fee == nil || req.Fee.Cmp(big.NewInt(0)) == 0 {
+			rf, err := te.transactor.FetchRegistrationFees(chainID)
+			if err != nil {
+				utils.ForwardError(c, err, apierror.Internal("Failed to fetch fees", contract.ErrCodeTransactorFetchFees))
+				return
+			}
 
-		regFee = rf.Fee
+			regFee = rf.Fee
+		} else {
+			regFee = req.Fee
+		}
 	}
 
 	err = te.transactor.RegisterIdentity(id.Address, big.NewInt(0), regFee, req.Beneficiary, chainID, req.ReferralToken)
 	if err != nil {
 		log.Err(err).Msgf("Failed identity registration request for ID: %s, %+v", id.Address, req)
-		c.Error(apierror.Internal("Could not register identity: "+err.Error(), contract.ErrCodeTransactorRegistration))
+		utils.ForwardError(c, err, apierror.Internal("Failed to register identity", contract.ErrCodeTransactorRegistration))
 		return
 	}
 
@@ -349,22 +405,23 @@ func (te *transactorEndpoint) RegisterIdentity(c *gin.Context) {
 }
 
 // swagger:operation GET /settle/history settlementList
-// ---
-// summary: Returns settlement history
-// description: Returns settlement history
-// responses:
-//   200:
-//     description: Returns settlement history
-//     schema:
-//       "$ref": "#/definitions/SettlementListResponse"
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Returns settlement history
+//	description: Returns settlement history
+//	responses:
+//	  200:
+//	    description: Returns settlement history
+//	    schema:
+//	      "$ref": "#/definitions/SettlementListResponse"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) SettlementHistory(c *gin.Context) {
 	query := contract.NewSettlementListQuery()
 	if err := query.Bind(c.Request); err != nil {
@@ -387,7 +444,9 @@ func (te *transactorEndpoint) SettlementHistory(c *gin.Context) {
 
 	withdrawalTotal := big.NewInt(0)
 	for _, s := range settlementsAll {
-		if s.IsWithdrawal {
+		// Amount can be nil for failed entries (e.g. a withdrawal the transactor queue reported as
+		// errored, stored with no amount). Guard against it to avoid a nil-deref panic on big.Int.Add.
+		if s.IsWithdrawal && s.Amount != nil {
 			withdrawalTotal.Add(withdrawalTotal, s.Amount)
 		}
 	}
@@ -397,26 +456,27 @@ func (te *transactorEndpoint) SettlementHistory(c *gin.Context) {
 }
 
 // swagger:operation POST /transactor/stake/decrease Decrease Stake
-// ---
-// summary: Decreases stake
-// description: Decreases stake on eth blockchain via the mysterium transactor.
-// parameters:
-// - in: body
-//   name: body
-//   description: decrease stake request
-//   schema:
-//     $ref: "#/definitions/DecreaseStakeRequest"
-// responses:
-//   200:
-//     description: Payout info registered
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Decreases stake
+//	description: Decreases stake on eth blockchain via the mysterium transactor.
+//	parameters:
+//	- in: body
+//	  name: body
+//	  description: decrease stake request
+//	  schema:
+//	    $ref: "#/definitions/DecreaseStakeRequest"
+//	responses:
+//	  200:
+//	    description: Payout info registered
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) DecreaseStake(c *gin.Context) {
 	var req contract.DecreaseStakeRequest
 	err := json.NewDecoder(c.Request.Body).Decode(&req)
@@ -435,7 +495,7 @@ func (te *transactorEndpoint) DecreaseStake(c *gin.Context) {
 	err = te.transactor.DecreaseStake(req.ID, chainID, req.Amount, fees.Fee)
 	if err != nil {
 		log.Err(err).Msgf("Failed decreases stake request for ID: %s, %+v", req.ID, req)
-		c.Error(err)
+		utils.ForwardError(c, err, apierror.Internal("Failed to decrease stake: "+err.Error(), contract.ErrCodeTransactorDecreaseStake))
 		return
 	}
 
@@ -443,26 +503,28 @@ func (te *transactorEndpoint) DecreaseStake(c *gin.Context) {
 }
 
 // swagger:operation POST /transactor/settle/withdraw Withdraw
-// ---
-// summary: Asks to perform withdrawal to l1.
-// description: Asks to perform withdrawal to l1.
-// parameters:
-// - in: body
-//   name: body
-//   description: withdraw request body
-//   schema:
-//     $ref: "#/definitions/WithdrawRequestDTO"
-// responses:
-//   202:
-//     description: Withdraw request accepted
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Asks to perform withdrawal to l1.
+//	deprecated: true
+//	description: Asks to perform withdrawal to l1.
+//	parameters:
+//	- in: body
+//	  name: body
+//	  description: withdraw request body
+//	  schema:
+//	    $ref: "#/definitions/WithdrawRequestDTO"
+//	responses:
+//	  202:
+//	    description: Withdraw request accepted
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) Withdraw(c *gin.Context) {
 	var req contract.WithdrawRequest
 	err := json.NewDecoder(c.Request.Body).Decode(&req)
@@ -512,48 +574,36 @@ func (te *transactorEndpoint) Withdraw(c *gin.Context) {
 			"beneficiary":   req.Beneficiary,
 			"amount":        amount.String(),
 		}).Msg("Withdrawal failed")
-		c.Error(apierror.Internal("Could not withdraw: "+err.Error(), contract.ErrCodeTransactorWithdraw))
+		utils.ForwardError(c, err, apierror.Internal("Could not withdraw", contract.ErrCodeTransactorWithdraw))
 		return
 	}
 
 	c.Status(http.StatusOK)
 }
 
-func (te *transactorEndpoint) parseWithdrawalAmount(amount string) (*big.Int, error) {
-	if amount == "" {
-		return nil, nil
-	}
-
-	res, ok := big.NewInt(0).SetString(amount, 10)
-	if !ok {
-		return nil, fmt.Errorf("%v is not a valid integer", amount)
-	}
-
-	return res, nil
-}
-
 // swagger:operation POST /transactor/stake/increase/sync StakeIncreaseSync
-// ---
-// summary: Forces the settlement with stake increase of promises for the given provider and hermes.
-// description: Forces a settlement with stake increase for the hermes promises and blocks until the settlement is complete.
-// parameters:
-// - in: body
-//   name: body
-//   description: Settle request
-//   schema:
-//     $ref: "#/definitions/SettleRequestDTO"
-// responses:
-//   202:
-//     description: Settle request accepted
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Forces the settlement with stake increase of promises for the given provider and hermes.
+//	description: Forces a settlement with stake increase for the hermes promises and blocks until the settlement is complete.
+//	parameters:
+//	- in: body
+//	  name: body
+//	  description: Settle request
+//	  schema:
+//	    $ref: "#/definitions/SettleRequestDTO"
+//	responses:
+//	  202:
+//	    description: Settle request accepted
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) SettleIntoStakeSync(c *gin.Context) {
 	err := te.settle(c.Request, te.promiseSettler.SettleIntoStake)
 	if err != nil {
 		log.Err(err).Msg("Settle into stake failed")
-		c.Error(apierror.Internal("Failed to settle into stake: "+err.Error(), contract.ErrCodeTransactorSettle))
+		utils.ForwardError(c, err, apierror.Internal("Could not settle into stake", contract.ErrCodeTransactorSettle))
 		return
 	}
 
@@ -561,22 +611,23 @@ func (te *transactorEndpoint) SettleIntoStakeSync(c *gin.Context) {
 }
 
 // swagger:operation POST /transactor/stake/increase/async StakeIncreaseAsync
-// ---
-// summary: forces the settlement with stake increase of promises for the given provider and hermes.
-// description: Forces a settlement with stake increase for the hermes promises and does not block.
-// parameters:
-// - in: body
-//   name: body
-//   description: settle request body
-//   schema:
-//     $ref: "#/definitions/SettleRequestDTO"
-// responses:
-//   202:
-//     description: Settle request accepted
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: forces the settlement with stake increase of promises for the given provider and hermes.
+//	description: Forces a settlement with stake increase for the hermes promises and does not block.
+//	parameters:
+//	- in: body
+//	  name: body
+//	  description: settle request body
+//	  schema:
+//	    $ref: "#/definitions/SettleRequestDTO"
+//	responses:
+//	  202:
+//	    description: Settle request accepted
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) SettleIntoStakeAsync(c *gin.Context) {
 	err := te.settle(c.Request, func(chainID int64, provider identity.Identity, hermes ...common.Address) error {
 		go func() {
@@ -588,7 +639,7 @@ func (te *transactorEndpoint) SettleIntoStakeAsync(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
-		c.Error(apierror.Internal("Could not settle into stake async: "+err.Error(), contract.ErrCodeTransactorSettleAsync))
+		utils.ForwardError(c, err, apierror.Internal("Could not settle into stake async", contract.ErrCodeTransactorSettle))
 		return
 	}
 
@@ -596,24 +647,25 @@ func (te *transactorEndpoint) SettleIntoStakeAsync(c *gin.Context) {
 }
 
 // swagger:operation POST /transactor/token/{token}/reward Reward
-// ---
-// summary: Returns the amount of reward for a token
-// deprecated: true
-// parameters:
-// - in: path
-//   name: token
-//   description: Token for which to lookup the reward
-//   type: string
-//   required: true
-// responses:
-//   200:
-//     description: Token Reward
-//     schema:
-//       "$ref": "#/definitions/TokenRewardAmount"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Returns the amount of reward for a token
+//	deprecated: true
+//	parameters:
+//	- in: path
+//	  name: token
+//	  description: Token for which to lookup the reward
+//	  type: string
+//	  required: true
+//	responses:
+//	  200:
+//	    description: Token Reward
+//	    schema:
+//	      "$ref": "#/definitions/TokenRewardAmount"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) TokenRewardAmount(c *gin.Context) {
 	token := c.Param("token")
 	reward, err := te.affiliator.RegistrationTokenReward(token)
@@ -632,13 +684,14 @@ func (te *transactorEndpoint) TokenRewardAmount(c *gin.Context) {
 }
 
 // swagger:operation GET /transactor/chains-summary Chains
-// ---
-// summary: Returns available chain map
-// responses:
-//   200:
-//     description: Chain Summary
-//     schema:
-//       "$ref": "#/definitions/ChainSummary"
+//
+//	---
+//	summary: Returns available chain map
+//	responses:
+//	  200:
+//	    description: Chain Summary
+//	    schema:
+//	      "$ref": "#/definitions/ChainSummary"
 func (te *transactorEndpoint) ChainSummary(c *gin.Context) {
 	chains := registry.Chains()
 	result := map[int64]string{}
@@ -665,29 +718,30 @@ type EligibilityResponse struct {
 }
 
 // swagger:operation GET /transactor/identities/{id}/eligibility Eligibility
-// ---
-// summary: Checks if given id is eligible for free registration
-// parameters:
-// - name: id
-//   in: path
-//   description: Identity address to register
-//   type: string
-//   required: true
-// responses:
-//   200:
-//     description: Eligibility response
-//     schema:
-//       "$ref": "#/definitions/EligibilityResponse"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Checks if given id is eligible for free registration
+//	parameters:
+//	- name: id
+//	  in: path
+//	  description: Identity address to register
+//	  type: string
+//	  required: true
+//	responses:
+//	  200:
+//	    description: Eligibility response
+//	    schema:
+//	      "$ref": "#/definitions/EligibilityResponse"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) FreeRegistrationEligibility(c *gin.Context) {
 	id := identity.FromAddress(c.Param("id"))
 
 	res, err := te.transactor.GetFreeRegistrationEligibility(id)
 	if err != nil {
-		c.Error(err)
+		utils.ForwardError(c, err, apierror.Internal("Failed to check if free registration is possible", contract.ErrCodeTransactorRegistration))
 		return
 	}
 
@@ -695,21 +749,22 @@ func (te *transactorEndpoint) FreeRegistrationEligibility(c *gin.Context) {
 }
 
 // swagger:operation GET /identities/provider/eligibility ProviderEligibility
-// ---
-// summary: Checks if provider is eligible for free registration
-// responses:
-//   200:
-//     description: Eligibility response
-//     schema:
-//       "$ref": "#/definitions/EligibilityResponse"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Checks if provider is eligible for free registration
+//	responses:
+//	  200:
+//	    description: Eligibility response
+//	    schema:
+//	      "$ref": "#/definitions/EligibilityResponse"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) FreeProviderRegistrationEligibility(c *gin.Context) {
 	res, err := te.transactor.GetFreeProviderRegistrationEligibility()
 	if err != nil {
-		c.Error(err)
+		utils.ForwardError(c, err, apierror.Internal("Failed to check if free registration is possible", contract.ErrCodeTransactorRegistration))
 		return
 	}
 
@@ -717,26 +772,27 @@ func (te *transactorEndpoint) FreeProviderRegistrationEligibility(c *gin.Context
 }
 
 // swagger:operation GET /identities/{id}/beneficiary-status
-// ---
-// summary: Returns beneficiary transaction status
-// description: Returns the last beneficiary transaction status for given identity
-// parameters:
-// - name: id
-//   in: path
-//   description: Identity address to register
-//   type: string
-//   required: true
-// responses:
-//   200:
-//     description: Returns beneficiary transaction status
-//     schema:
-//       "$ref": "#/definitions/BeneficiaryTxStatus"
-//   404:
-//     description: Beneficiary change never recorded.
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Returns beneficiary transaction status
+//	description: Returns the last beneficiary transaction status for given identity
+//	parameters:
+//	- name: id
+//	  in: path
+//	  description: Identity address to register
+//	  type: string
+//	  required: true
+//	responses:
+//	  200:
+//	    description: Returns beneficiary transaction status
+//	    schema:
+//	      "$ref": "#/definitions/BeneficiaryTxStatus"
+//	  404:
+//	    description: Beneficiary change never recorded.
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) BeneficiaryTxStatus(c *gin.Context) {
 	id := identity.FromAddress(c.Param("id"))
 	current, err := te.bprovider.GetBeneficiary(id.ToCommonAddress())
@@ -747,7 +803,14 @@ func (te *transactorEndpoint) BeneficiaryTxStatus(c *gin.Context) {
 	status, err := te.bhandler.CleanupAndGetChangeStatus(id, current.Hex())
 	if err != nil {
 		if errors.Is(err, storm.ErrNotFound) {
-			c.Status(http.StatusNotFound)
+			utils.WriteAsJSON(
+				&contract.BeneficiaryTxStatus{
+					State:    beneficiary.NotFound,
+					Error:    "",
+					ChangeTo: "",
+				},
+				c.Writer,
+			)
 			return
 		}
 		c.Error(apierror.Internal("Failed to get current transaction status: "+err.Error(), contract.ErrCodeTransactorBeneficiaryTxStatus))
@@ -765,22 +828,23 @@ func (te *transactorEndpoint) BeneficiaryTxStatus(c *gin.Context) {
 }
 
 // swagger:operation POST /identities/{id}/beneficiary
-// ---
-// summary: Settle with Beneficiary
-// description: Change beneficiary and settle earnings to it. This is async method.
-// parameters:
-// - name: id
-//   in: path
-//   description: Identity address to register
-//   type: string
-//   required: true
-// responses:
-//   202:
-//     description: Settle request accepted
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Settle with Beneficiary
+//	description: Change beneficiary and settle earnings to it. This is async method.
+//	parameters:
+//	- name: id
+//	  in: path
+//	  description: Identity address to register
+//	  type: string
+//	  required: true
+//	responses:
+//	  202:
+//	    description: Settle request accepted
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (te *transactorEndpoint) SettleWithBeneficiaryAsync(c *gin.Context) {
 	id := c.Param("id")
 
@@ -794,8 +858,9 @@ func (te *transactorEndpoint) SettleWithBeneficiaryAsync(c *gin.Context) {
 	chainID := config.GetInt64(config.FlagChainID)
 
 	hermesID := common.HexToAddress(req.HermesID)
+	hermeses := []common.Address{hermesID}
 	if hermesID == common.HexToAddress("") {
-		hermesID, err = te.addressProvider.GetActiveHermes(chainID)
+		hermeses, err = te.addressProvider.GetKnownHermeses(chainID)
 		if err != nil {
 			c.Error(err)
 			return
@@ -803,7 +868,7 @@ func (te *transactorEndpoint) SettleWithBeneficiaryAsync(c *gin.Context) {
 	}
 
 	go func() {
-		err = te.bhandler.SettleAndSaveBeneficiary(identity.FromAddress(id), hermesID, common.HexToAddress(req.Beneficiary))
+		err = te.bhandler.SettleAndSaveBeneficiary(identity.FromAddress(id), hermeses, common.HexToAddress(req.Beneficiary))
 		if err != nil {
 			log.Err(err).Msgf("Failed set beneficiary request for ID: %s, %+v", id, req)
 		}
@@ -850,6 +915,10 @@ func AddRoutesForTransactor(
 			transGroup.GET("/token/:token/reward", a.TokenRewardAmount)
 			transGroup.GET("/chain-summary", te.ChainSummary)
 		}
+		transGroupV2 := e.Group("/v2/transactor")
+		{
+			transGroupV2.GET("/fees", te.TransactorFeesV2)
+		}
 		return nil
 	}
 }
@@ -858,10 +927,12 @@ func (te *transactorEndpoint) canRegisterForFree(req *contract.IdentityRegisterR
 	if req.ReferralToken != nil {
 		return true
 	}
-	resp, err := te.pilvytis.GetRegistrationPaymentStatus(id)
+	eligible, err := te.transactor.GetFreeRegistrationEligibility(id)
+
 	if err != nil {
 		log.Warn().AnErr("err", err).Msg("Failed to get registration payment status from pilvytis")
 		return false
 	}
-	return resp.Paid
+
+	return eligible
 }

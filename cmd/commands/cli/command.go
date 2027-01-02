@@ -27,8 +27,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mysteriumnetwork/terms/terms-go"
-
 	"github.com/anmitsu/go-shlex"
 	"github.com/chzyer/readline"
 	"github.com/rs/zerolog/log"
@@ -48,6 +46,7 @@ import (
 	tequilapi_client "github.com/mysteriumnetwork/node/tequilapi/client"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/mysteriumnetwork/node/utils"
+	"github.com/mysteriumnetwork/terms/terms-go"
 )
 
 // CommandName is the name which is used to call this command
@@ -176,7 +175,6 @@ func (c *cliApp) Run(ctx *cli.Context) (err error) {
 	}
 
 	c.completer = newAutocompleter(c.tequilapi, c.fetchedProposals)
-	c.fetchedProposals = c.fetchProposals()
 
 	if ctx.Args().Len() > 0 {
 		return c.handleActions(ctx.Args().Slice())
@@ -291,6 +289,18 @@ func (c *cliApp) connect(args []string) (err error) {
 	}
 
 	consumerID, providerID, serviceType := args[0], args[1], args[2]
+	migrationStatus, err := c.tequilapi.MigrateHermesStatus(consumerID)
+	if migrationStatus.Status == contract.MigrationStatusRequired {
+		clio.Infof("Hermes migration status: %s\n", migrationStatus.Status)
+		clio.Info("Migration started")
+		err := c.tequilapi.MigrateHermes(consumerID)
+		if err != nil {
+			return err
+		}
+		clio.Info("Migration finished successfully")
+		clio.Info("Try to reconnect")
+		return nil
+	}
 
 	if !services.IsTypeValid(serviceType) {
 		return fmt.Errorf("invalid service type, expected one of: %s", strings.Join(services.Types(), ","))
@@ -492,7 +502,7 @@ func (c *cliApp) proposals(args []string) (err error) {
 			}
 		}
 
-		msg := fmt.Sprintf("- provider id: %v\ttype: %v\tcountry: %v\taccess policies: %v", proposal.ProviderID, proposal.ServiceType, country, strings.Join(policies, ","))
+		msg := fmt.Sprintf("- provider id: %v\ttype: %v\tcountry: %v\taccess policies: %v\tprovider type: %v", proposal.ProviderID, proposal.ServiceType, country, strings.Join(policies, ","), proposal.Location.IPType)
 
 		if filter == "" ||
 			strings.Contains(proposal.ProviderID, filter) ||
@@ -632,8 +642,6 @@ func newAutocompleter(tequilapi *tequilapi_client.Client, proposals []contract.P
 			readline.PcItem("new"),
 			readline.PcItem("unlock", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
 			readline.PcItem("register", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
-			readline.PcItem("get-payout-address", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
-			readline.PcItem("set-payout-address", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
 			readline.PcItem("beneficiary-status", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
 			readline.PcItem("beneficiary-set", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
 			readline.PcItem("settle", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
@@ -641,6 +649,9 @@ func newAutocompleter(tequilapi *tequilapi_client.Client, proposals []contract.P
 			readline.PcItem("export", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
 			readline.PcItem("import"),
 			readline.PcItem("withdraw", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
+			readline.PcItem("last-withdrawal", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
+			readline.PcItem("migrate-hermes", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
+			readline.PcItem("migrate-hermes-status", readline.PcItemDynamic(getIdentityOptionList(tequilapi))),
 		),
 		readline.PcItem("status"),
 		readline.PcItem(
@@ -676,6 +687,7 @@ func parseStartFlags(serviceType string, args ...string) (services.StartOptions,
 	config.RegisterFlagsServiceStart(&flags)
 	config.RegisterFlagsServiceOpenvpn(&flags)
 	config.RegisterFlagsServiceWireguard(&flags)
+	config.RegisterFlagsServiceQuic(&flags)
 	config.RegisterFlagsServiceNoop(&flags)
 
 	set := flag.NewFlagSet("", flag.ContinueOnError)
@@ -690,6 +702,7 @@ func parseStartFlags(serviceType string, args ...string) (services.StartOptions,
 	config.ParseFlagsServiceStart(ctx)
 	config.ParseFlagsServiceOpenvpn(ctx)
 	config.ParseFlagsServiceWireguard(ctx)
+	config.ParseFlagsServiceQuic(ctx)
 	config.ParseFlagsServiceNoop(ctx)
 
 	return services.GetStartOptions(serviceType)

@@ -147,6 +147,48 @@
         }
       }
     },
+    "/auth/login-mystnodes": {
+      "get": {
+        "description": "SSO init endpoint to auth via mystnodes",
+        "tags": [
+          "SSO"
+        ],
+        "summary": "LoginMystnodesInit",
+        "operationId": "LoginMystnodesInit",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "a redirect to send authorization grant to",
+            "name": "redirect_url",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "link response",
+            "schema": {
+              "$ref": "#/definitions/MystnodesSSOLinkResponse"
+            }
+          }
+        }
+      },
+      "post": {
+        "description": "SSO login using grant provided by mystnodes.com",
+        "tags": [
+          "SSO"
+        ],
+        "summary": "LoginMystnodesWithGrant",
+        "operationId": "LoginMystnodesWithGrant",
+        "responses": {
+          "200": {
+            "description": "grant was verified against mystnodes using PKCE workflow. This will set access token cookie."
+          },
+          "401": {
+            "description": "grant failed to be verified"
+          }
+        }
+      }
+    },
     "/auth/logout": {
       "delete": {
         "description": "Clears authentication cookie",
@@ -164,7 +206,7 @@
     },
     "/auth/password": {
       "put": {
-        "description": "Changes user password",
+        "description": "Changes user password, invalidates all auth tokens and sets cookie with a new one",
         "tags": [
           "Authentication"
         ],
@@ -181,7 +223,10 @@
         ],
         "responses": {
           "200": {
-            "description": "Password changed successfully"
+            "description": "Password changed successfully",
+            "schema": {
+              "$ref": "#/definitions/AuthResponse"
+            }
           },
           "400": {
             "description": "Failed to parse or request validation failed",
@@ -305,6 +350,12 @@
               "$ref": "#/definitions/ConnectionInfoDTO"
             }
           },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
           "500": {
             "description": "Internal server error",
             "schema": {
@@ -367,6 +418,12 @@
         "responses": {
           "202": {
             "description": "Connection stopped"
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
           },
           "422": {
             "description": "Unable to process the request at this point (e.g. no active connection exists)",
@@ -431,6 +488,54 @@
         }
       }
     },
+    "/connection/proxy/ip": {
+      "get": {
+        "description": "Returns proxy public IP address",
+        "tags": [
+          "Connection"
+        ],
+        "summary": "Returns IP address",
+        "operationId": "getProxyIP",
+        "responses": {
+          "200": {
+            "description": "Public IP address",
+            "schema": {
+              "$ref": "#/definitions/IPDTO"
+            }
+          },
+          "503": {
+            "description": "Service unavailable",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/connection/proxy/location": {
+      "get": {
+        "description": "Returns proxy connection locations",
+        "tags": [
+          "Connection"
+        ],
+        "summary": "Returns proxy connection location",
+        "operationId": "getProxyLocation",
+        "responses": {
+          "200": {
+            "description": "Proxy connection locations",
+            "schema": {
+              "$ref": "#/definitions/LocationDTO"
+            }
+          },
+          "503": {
+            "description": "Service unavailable",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
     "/connection/statistics": {
       "get": {
         "description": "Returns statistics about current connection",
@@ -444,6 +549,30 @@
             "description": "Connection statistics",
             "schema": {
               "$ref": "#/definitions/ConnectionStatisticsDTO"
+            }
+          }
+        }
+      }
+    },
+    "/connection/traffic": {
+      "get": {
+        "description": "Returns traffic information about requested connection",
+        "tags": [
+          "Connection"
+        ],
+        "summary": "Returns connection traffic information",
+        "operationId": "connectionTraffic",
+        "responses": {
+          "200": {
+            "description": "Connection traffic",
+            "schema": {
+              "$ref": "#/definitions/ConnectionTrafficDTO"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
             }
           }
         }
@@ -521,29 +650,69 @@
         }
       }
     },
-    "/feedback/issue": {
+    "/export": {
       "post": {
-        "description": "Reports user issue to github",
+        "description": "Creates identity and stores in keystore encrypted with passphrase",
         "tags": [
-          "Feedback"
+          "export"
         ],
-        "summary": "Reports user issue to github",
-        "operationId": "reportIssueGithub",
+        "summary": "Exports a given identity",
+        "operationId": "Identity",
         "parameters": [
           {
-            "description": "Report issue request",
+            "description": "Parameter in body (passphrase) required for creating new identity",
             "name": "body",
             "in": "body",
             "schema": {
-              "$ref": "#/definitions/ReportIssueRequest"
+              "$ref": "#/definitions/IdentityExportRequestDTO"
             }
           }
         ],
         "responses": {
           "200": {
-            "description": "Issue reported",
+            "description": "Identity created",
             "schema": {
-              "$ref": "#/definitions/ReportIssueSuccess"
+              "$ref": "#/definitions/IdentityExportResponseDTO"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/feedback/bug-report": {
+      "post": {
+        "description": "Creates a bug report with logs",
+        "tags": [
+          "Feedback"
+        ],
+        "summary": "Creates a bug report",
+        "operationId": "bugReport",
+        "parameters": [
+          {
+            "description": "Report a bug",
+            "name": "body",
+            "in": "body",
+            "schema": {
+              "$ref": "#/definitions/BugReport"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bug report response",
+            "schema": {
+              "$ref": "#/definitions/CreateBugReportResponse"
             }
           },
           "400": {
@@ -563,6 +732,65 @@
             "schema": {
               "$ref": "#/definitions/APIError"
             }
+          },
+          "503": {
+            "description": "Unavailable",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/feedback/issue": {
+      "post": {
+        "description": "Reports user issue to github",
+        "tags": [
+          "Feedback"
+        ],
+        "summary": "Reports user issue to github",
+        "operationId": "reportIssueGithub",
+        "deprecated": true,
+        "parameters": [
+          {
+            "description": "Bug report issue request",
+            "name": "body",
+            "in": "body",
+            "schema": {
+              "$ref": "#/definitions/BugReport"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Issue reported",
+            "schema": {
+              "$ref": "#/definitions/ReportIssueGithubResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "429": {
+            "description": "Too many requests (max. 1/minute)",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
           }
         }
       }
@@ -575,13 +803,14 @@
         ],
         "summary": "Reports user issue to intercom",
         "operationId": "reportIssueIntercom",
+        "deprecated": true,
         "parameters": [
           {
             "description": "Report issue request",
             "name": "body",
             "in": "body",
             "schema": {
-              "$ref": "#/definitions/ReportIntercomIssueRequest"
+              "$ref": "#/definitions/UserReport"
             }
           }
         ],
@@ -603,6 +832,12 @@
           },
           "500": {
             "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "503": {
+            "description": "Unavailable",
             "schema": {
               "$ref": "#/definitions/APIError"
             }
@@ -896,136 +1131,6 @@
         }
       }
     },
-    "/identities/{id}/payment-order": {
-      "get": {
-        "description": "Gets all orders for a given identity from the pilvytis service",
-        "tags": [
-          "Order"
-        ],
-        "summary": "Get all orders for identity",
-        "operationId": "getOrders",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "string",
-            "description": "Identity for which to get orders",
-            "name": "id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "List of orders",
-            "schema": {
-              "type": "array",
-              "items": {
-                "$ref": "#/definitions/OrderResponse"
-              }
-            }
-          },
-          "500": {
-            "description": "Internal server error",
-            "schema": {
-              "$ref": "#/definitions/APIError"
-            }
-          }
-        }
-      },
-      "post": {
-        "description": "Takes the given data and tries to create a new payment order in the pilvytis service.",
-        "tags": [
-          "Order"
-        ],
-        "summary": "Create order",
-        "operationId": "createOrder",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "string",
-            "description": "Identity for which to create an order",
-            "name": "id",
-            "in": "path",
-            "required": true
-          },
-          {
-            "description": "Required data to create a new order",
-            "name": "body",
-            "in": "body",
-            "schema": {
-              "$ref": "#/definitions/OrderRequest"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Order object",
-            "schema": {
-              "$ref": "#/definitions/OrderResponse"
-            }
-          },
-          "400": {
-            "description": "Failed to parse or request validation failed",
-            "schema": {
-              "$ref": "#/definitions/APIError"
-            }
-          },
-          "500": {
-            "description": "Internal server error",
-            "schema": {
-              "$ref": "#/definitions/APIError"
-            }
-          }
-        }
-      }
-    },
-    "/identities/{id}/payment-order/{order_id}": {
-      "get": {
-        "description": "Gets an order for a given identity and order id combo from the pilvytis service",
-        "tags": [
-          "Order"
-        ],
-        "summary": "Get order",
-        "operationId": "getOrder",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "string",
-            "description": "Identity for which to get an order",
-            "name": "id",
-            "in": "path",
-            "required": true
-          },
-          {
-            "type": "integer",
-            "description": "Order id",
-            "name": "order_id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Order object",
-            "schema": {
-              "$ref": "#/definitions/OrderResponse"
-            }
-          },
-          "400": {
-            "description": "Failed to parse or request validation failed",
-            "schema": {
-              "$ref": "#/definitions/APIError"
-            }
-          },
-          "500": {
-            "description": "Internal server error",
-            "schema": {
-              "$ref": "#/definitions/APIError"
-            }
-          }
-        }
-      }
-    },
     "/identities/{id}/register": {
       "post": {
         "description": "Registers identity on Mysterium Network smart contracts using Transactor",
@@ -1168,54 +1273,6 @@
         }
       }
     },
-    "/identities/{id}/{gw}/payment-order": {
-      "post": {
-        "description": "Takes the given data and tries to create a new payment order in the pilvytis service.",
-        "tags": [
-          "Order"
-        ],
-        "summary": "Create order",
-        "operationId": "createPaymentGatewayOrder",
-        "parameters": [
-          {
-            "type": "string",
-            "description": "Identity for which to create an order",
-            "name": "id",
-            "in": "path",
-            "required": true
-          },
-          {
-            "type": "string",
-            "description": "Gateway for which a payment order is created",
-            "name": "gw",
-            "in": "path",
-            "required": true
-          },
-          {
-            "description": "Required data to create a new order",
-            "name": "body",
-            "in": "body",
-            "schema": {
-              "$ref": "#/definitions/PaymentOrderRequest"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Payment order",
-            "schema": {
-              "$ref": "#/definitions/PaymentOrderResponse"
-            }
-          },
-          "500": {
-            "description": "Internal server error",
-            "schema": {
-              "$ref": "#/definitions/APIError"
-            }
-          }
-        }
-      }
-    },
     "/location": {
       "get": {
         "description": "Returns original locations",
@@ -1296,6 +1353,76 @@
         }
       }
     },
+    "/mmn/claim-link": {
+      "get": {
+        "description": "Generates claim link to claim Node on mystnodes.com with a click",
+        "tags": [
+          "MMN"
+        ],
+        "summary": "Generate claim link",
+        "operationId": "getClaimLink",
+        "responses": {
+          "200": {
+            "description": "Link response",
+            "schema": {
+              "$ref": "#/definitions/MMNLinkRedirectResponse"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/mmn/onboarding": {
+      "get": {
+        "description": "Generates onboarding link for one click onboarding",
+        "tags": [
+          "MMN"
+        ],
+        "summary": "Generate onboarding link",
+        "operationId": "GetOnboardingLink",
+        "responses": {
+          "200": {
+            "description": "Link response",
+            "schema": {
+              "$ref": "#/definitions/MMNLinkRedirectResponse"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      },
+      "post": {
+        "description": "verify grant for onboarding",
+        "tags": [
+          "MMN"
+        ],
+        "summary": "verify grant for onboarding",
+        "operationId": "VerifyGrant",
+        "responses": {
+          "200": {
+            "description": "Link response",
+            "schema": {
+              "$ref": "#/definitions/MMNGrantVerificationResponse"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
     "/mmn/report": {
       "get": {
         "description": "returns MMN's API key",
@@ -1338,11 +1465,56 @@
         }
       }
     },
+    "/node/latest-release": {
+      "get": {
+        "description": "Checks for latest Node release package and retrieves its information",
+        "tags": [
+          "node"
+        ],
+        "summary": "Latest Node release information",
+        "operationId": "GetLatestRelease",
+        "responses": {
+          "200": {
+            "description": "Latest Node release information",
+            "schema": {
+              "$ref": "#/definitions/LatestReleaseResponse"
+            }
+          },
+          "500": {
+            "description": "Failed to retrieve latest Node release information",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/node/monitoring-agent-statuses": {
+      "get": {
+        "description": "Node connectivity statuses as seen by monitoring agent",
+        "tags": [
+          "provider"
+        ],
+        "summary": "Provides Node connectivity statuses from monitoring agent",
+        "operationId": "MonitoringAgentStatuses",
+        "responses": {
+          "200": {
+            "description": "Monitoring agent statuses (\"success\"/\"cancelled\"/\"connect_drop/\"connect_fail/\"internet_fail)",
+            "schema": {
+              "$ref": "#/definitions/MonitoringAgentResponse"
+            }
+          }
+        }
+      }
+    },
     "/node/monitoring-status": {
       "get": {
         "description": "Node Status as seen by monitoring agent",
+        "tags": [
+          "provider"
+        ],
         "summary": "Provides Node proposal status",
-        "operationId": "NODE",
+        "operationId": "NodeStatus",
         "responses": {
           "200": {
             "description": "Node status (\"passed\"/\"failed\"/\"pending)",
@@ -1353,23 +1525,25 @@
         }
       }
     },
-    "/payment-order-currencies": {
+    "/node/provider/activity-stats": {
       "get": {
-        "description": "Gets all possible currencies that can be used for payments",
+        "description": "Node activity stats",
         "tags": [
-          "Order"
+          "provider"
         ],
-        "summary": "Get all possible currencies for payments",
-        "operationId": "getOrdersCurrencies",
-        "deprecated": true,
+        "summary": "Provides Node activity stats",
+        "operationId": "GetProviderActivityStats",
         "responses": {
           "200": {
-            "description": "Array of order objects",
+            "description": "Provider activity stats",
             "schema": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
+              "$ref": "#/definitions/ActivityStatsResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
             }
           },
           "500": {
@@ -1381,20 +1555,321 @@
         }
       }
     },
-    "/payment-order-options": {
+    "/node/provider/consumers-count": {
       "get": {
-        "description": "Includes minimum amount of myst required when topping up and suggested amounts",
+        "description": "Node unique consumers count served during a period of time.",
         "tags": [
-          "Order"
+          "provider"
         ],
-        "summary": "Get payment order options",
-        "operationId": "GetPaymentOrderOptions",
-        "deprecated": true,
+        "summary": "Provides Node consumers number served during a period of time",
+        "operationId": "GetProviderConsumersCount",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "period of time (\"1d\", \"7d\", \"30d\")",
+            "name": "range",
+            "in": "query"
+          }
+        ],
         "responses": {
           "200": {
-            "description": "Amount options for creating a payment order",
+            "description": "Provider consumers count",
             "schema": {
-              "$ref": "#/definitions/PaymentOrderOptions"
+              "$ref": "#/definitions/ProviderConsumersCountResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/node/provider/quality": {
+      "get": {
+        "description": "Node connectivity quality",
+        "tags": [
+          "provider"
+        ],
+        "summary": "Provides Node quality",
+        "operationId": "GetProviderQuality",
+        "responses": {
+          "200": {
+            "description": "Provider quality",
+            "schema": {
+              "$ref": "#/definitions/QualityInfoResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/node/provider/series/data": {
+      "get": {
+        "description": "Node data series metrics of transferred bytes during a period of time.",
+        "tags": [
+          "provider"
+        ],
+        "summary": "Provides Node data series metrics of transferred bytes",
+        "operationId": "GetProviderTransferredDataSeries",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "period of time (\"1d\", \"7d\", \"30d\")",
+            "name": "range",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider time series metrics of transferred bytes",
+            "schema": {
+              "$ref": "#/definitions/ProviderTransferredDataSeriesResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/node/provider/series/earnings": {
+      "get": {
+        "description": "Node time series metrics of earnings during a period of time.",
+        "tags": [
+          "provider"
+        ],
+        "summary": "Provides Node  time series metrics of earnings during a period of time",
+        "operationId": "GetProviderEarningsSeries",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "period of time (\"1d\", \"7d\", \"30d\")",
+            "name": "range",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider time series metrics of MYSTT earnings",
+            "schema": {
+              "$ref": "#/definitions/ProviderEarningsSeriesResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/node/provider/series/sessions": {
+      "get": {
+        "description": "Node time series metrics of sessions started during a period of time.",
+        "tags": [
+          "provider"
+        ],
+        "summary": "Provides Node data series metrics of sessions started during a period of time",
+        "operationId": "GetProviderSessionsSeries",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "period of time (\"1d\", \"7d\", \"30d\")",
+            "name": "range",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider time series metrics of started sessions",
+            "schema": {
+              "$ref": "#/definitions/ProviderSessionsSeriesResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/node/provider/service-earnings": {
+      "get": {
+        "description": "Node earnings per service and total earnings in the all network.",
+        "tags": [
+          "provider"
+        ],
+        "summary": "Provides Node earnings per service and total earnings in the all network",
+        "operationId": "GetProviderServiceEarnings",
+        "responses": {
+          "200": {
+            "description": "earnings per service and total earnings",
+            "schema": {
+              "$ref": "#/definitions/EarningsPerServiceResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/node/provider/sessions": {
+      "get": {
+        "description": "Node sessions metrics during a period of time",
+        "tags": [
+          "provider"
+        ],
+        "summary": "Provides Node sessions data during a period of time",
+        "operationId": "GetProviderSessions",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "period of time (\"1d\", \"7d\", \"30d\")",
+            "name": "range",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider sessions list",
+            "schema": {
+              "$ref": "#/definitions/ProviderSessionsResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/node/provider/sessions-count": {
+      "get": {
+        "description": "Node sessions count during a period of time",
+        "tags": [
+          "provider"
+        ],
+        "summary": "Provides Node sessions number during a period of time",
+        "operationId": "GetProviderSessionsCount",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "period of time (\"1d\", \"7d\", \"30d\")",
+            "name": "range",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider sessions count",
+            "schema": {
+              "$ref": "#/definitions/ProviderSessionsCountResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/node/provider/transferred-data": {
+      "get": {
+        "description": "Node transferred data during a period of time",
+        "tags": [
+          "provider"
+        ],
+        "summary": "Provides total traffic served by the provider during a period of time",
+        "operationId": "GetProviderTransferredData",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "period of time (\"1d\", \"7d\", \"30d\")",
+            "name": "range",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider transferred data",
+            "schema": {
+              "$ref": "#/definitions/ProviderTransferredDataResponse"
+            }
+          },
+          "400": {
+            "description": "Failed to parse or request validation failed",
+            "schema": {
+              "$ref": "#/definitions/APIError"
             }
           },
           "500": {
@@ -2202,6 +2677,7 @@
         "description": "Returns fees applied by Transactor",
         "summary": "Returns fees",
         "operationId": "FeesDTO",
+        "deprecated": true,
         "responses": {
           "200": {
             "description": "Fees applied by Transactor",
@@ -2308,6 +2784,7 @@
         "description": "Asks to perform withdrawal to l1.",
         "summary": "Asks to perform withdrawal to l1.",
         "operationId": "Withdraw",
+        "deprecated": true,
         "parameters": [
           {
             "description": "withdraw request body",
@@ -2762,6 +3239,54 @@
         }
       }
     },
+    "/v2/identities/{id}/{gw}/payment-order": {
+      "post": {
+        "description": "Takes the given data and tries to create a new payment order in the pilvytis service.",
+        "tags": [
+          "Order"
+        ],
+        "summary": "Create order",
+        "operationId": "createPaymentGatewayOrder",
+        "parameters": [
+          {
+            "type": "string",
+            "description": "Identity for which to create an order",
+            "name": "id",
+            "in": "path",
+            "required": true
+          },
+          {
+            "type": "string",
+            "description": "Gateway for which a payment order is created",
+            "name": "gw",
+            "in": "path",
+            "required": true
+          },
+          {
+            "description": "Required data to create a new order",
+            "name": "body",
+            "in": "body",
+            "schema": {
+              "$ref": "#/definitions/PaymentOrderRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Payment order",
+            "schema": {
+              "$ref": "#/definitions/PaymentOrderResponse"
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
     "/v2/payment-order-gateways": {
       "get": {
         "description": "Returns gateway configuration including supported currencies, minimum amounts, etc.",
@@ -2770,6 +3295,15 @@
         ],
         "summary": "Get payment gateway configuration.",
         "operationId": "getPaymentGateways",
+        "parameters": [
+          {
+            "type": "string",
+            "default": "MYST",
+            "description": "Currency for payment order options",
+            "name": "options_currency",
+            "in": "query"
+          }
+        ],
         "responses": {
           "200": {
             "description": "List of payment gateways",
@@ -2778,6 +3312,27 @@
               "items": {
                 "$ref": "#/definitions/GatewaysResponse"
               }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "schema": {
+              "$ref": "#/definitions/APIError"
+            }
+          }
+        }
+      }
+    },
+    "/v2/transactor/fees": {
+      "get": {
+        "description": "Returns fees applied by Transactor",
+        "summary": "Returns fees",
+        "operationId": "CombinedFeesResponse",
+        "responses": {
+          "200": {
+            "description": "Fees applied by Transactor",
+            "schema": {
+              "$ref": "#/definitions/CombinedFeesResponse"
             }
           },
           "500": {
@@ -2840,14 +3395,22 @@
       },
       "x-go-package": "github.com/mysteriumnetwork/node/market"
     },
-    "Address": {
-      "type": "array",
-      "title": "Address represents the 20 byte address of an Ethereum account.",
-      "items": {
-        "type": "integer",
-        "format": "uint8"
+    "ActivityStatsResponse": {
+      "type": "object",
+      "title": "ActivityStatsResponse reflects a node activity stats.",
+      "properties": {
+        "active_percent": {
+          "type": "number",
+          "format": "double",
+          "x-go-name": "Active"
+        },
+        "online_percent": {
+          "type": "number",
+          "format": "double",
+          "x-go-name": "Online"
+        }
       },
-      "x-go-package": "github.com/ethereum/go-ethereum/common"
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
     "AuthRequest": {
       "type": "object",
@@ -2886,10 +3449,23 @@
       "title": "BalanceDTO holds balance information.",
       "properties": {
         "balance": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Balance",
+          "x-go-type": "math/big.Int"
         },
         "balance_tokens": {
           "$ref": "#/definitions/Tokens"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "BeneficiaryAddressRequest": {
+      "description": "BeneficiaryAddressRequest address of the beneficiary",
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string",
+          "x-go-name": "Address"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -2912,6 +3488,21 @@
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "BugReport": {
+      "description": "BugReport represents user input when submitting an issue report",
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string",
+          "x-go-name": "Description"
+        },
+        "email": {
+          "type": "string",
+          "x-go-name": "Email"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/feedback"
     },
     "BuildInfoDTO": {
       "type": "object",
@@ -2965,6 +3556,28 @@
         "username": {
           "type": "string",
           "x-go-name": "Username"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "CombinedFeesResponse": {
+      "type": "object",
+      "title": "CombinedFeesResponse represents transactor fees.",
+      "properties": {
+        "current": {
+          "$ref": "#/definitions/TransactorFees"
+        },
+        "hermes_percent": {
+          "type": "string",
+          "x-go-name": "HermesPercent"
+        },
+        "last": {
+          "$ref": "#/definitions/TransactorFees"
+        },
+        "server_time": {
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "ServerTime"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -3081,6 +3694,12 @@
         "proposal": {
           "$ref": "#/definitions/ProposalDTO"
         },
+        "provider_tunnel_ip": {
+          "description": "ProviderTunnelIP is the provider address inside this connection's tunnel.",
+          "type": "string",
+          "x-go-name": "ProviderTunnelIP",
+          "example": "10.182.7.1"
+        },
         "session_id": {
           "type": "string",
           "x-go-name": "SessionID",
@@ -3113,6 +3732,12 @@
         },
         "proposal": {
           "$ref": "#/definitions/ProposalDTO"
+        },
+        "provider_tunnel_ip": {
+          "description": "ProviderTunnelIP is the provider address inside this connection's tunnel.",
+          "type": "string",
+          "x-go-name": "ProviderTunnelIP",
+          "example": "10.182.7.1"
         },
         "session_id": {
           "type": "string",
@@ -3168,7 +3793,29 @@
           "example": 1024
         },
         "tokens_spent": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "TokensSpent",
+          "x-go-type": "math/big.Int",
+          "example": "500000"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "ConnectionTrafficDTO": {
+      "type": "object",
+      "title": "ConnectionTrafficDTO holds consumer connection traffic information.",
+      "properties": {
+        "bytes_received": {
+          "type": "integer",
+          "format": "uint64",
+          "x-go-name": "BytesReceived",
+          "example": 1024
+        },
+        "bytes_sent": {
+          "type": "integer",
+          "format": "uint64",
+          "x-go-name": "BytesSent",
+          "example": 1024
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -3186,6 +3833,37 @@
       },
       "x-go-name": "sessionConnectivityStatusCollection",
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/endpoints"
+    },
+    "CreateBugReportResponse": {
+      "description": "CreateBugReportResponse response for bug report creation",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "x-go-name": "Email"
+        },
+        "identity": {
+          "type": "string",
+          "x-go-name": "Identity"
+        },
+        "ip": {
+          "type": "string",
+          "x-go-name": "Ip"
+        },
+        "ip_type": {
+          "type": "string",
+          "x-go-name": "IpType"
+        },
+        "message": {
+          "type": "string",
+          "x-go-name": "Message"
+        },
+        "node_country": {
+          "type": "string",
+          "x-go-name": "NodeCountry"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/feedback"
     },
     "CurrencyExchangeDTO": {
       "type": "object",
@@ -3208,16 +3886,26 @@
       "title": "CurrentPriceResponse represents the price.",
       "properties": {
         "price_per_gib": {
-          "$ref": "#/definitions/Int"
+          "description": "deprecated",
+          "type": "string",
+          "x-go-name": "PricePerGiB",
+          "x-go-type": "math/big.Int"
         },
         "price_per_gib_tokens": {
           "$ref": "#/definitions/Tokens"
         },
         "price_per_hour": {
-          "$ref": "#/definitions/Int"
+          "description": "deprecated",
+          "type": "string",
+          "x-go-name": "PricePerHour",
+          "x-go-type": "math/big.Int"
         },
         "price_per_hour_tokens": {
           "$ref": "#/definitions/Tokens"
+        },
+        "service_type": {
+          "type": "string",
+          "x-go-name": "ServiceType"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -3232,7 +3920,9 @@
       "type": "object",
       "properties": {
         "amount": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Amount",
+          "x-go-type": "math/big.Int"
         },
         "id": {
           "type": "string",
@@ -3258,7 +3948,8 @@
       "properties": {
         "error": {
           "type": "string",
-          "x-go-name": "Err"
+          "x-go-name": "Err",
+          "x-go-type": "error"
         },
         "progress_percent": {
           "type": "integer",
@@ -3284,6 +3975,46 @@
           "$ref": "#/definitions/Tokens"
         },
         "earnings_total": {
+          "$ref": "#/definitions/Tokens"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "EarningsPerServiceResponse": {
+      "description": "EarningsPerServiceResponse contains information about earnings per service",
+      "type": "object",
+      "properties": {
+        "data_transfer_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "dvpn_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "monitoring_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "public_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "scraping_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "total_data_transfer_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "total_dvpn_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "total_monitoring_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "total_public_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "total_scraping_tokens": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "total_tokens": {
           "$ref": "#/definitions/Tokens"
         }
       },
@@ -3368,7 +4099,9 @@
       "type": "object",
       "properties": {
         "decreaseStake": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "DecreaseStake",
+          "x-go-type": "math/big.Int"
         },
         "decrease_stake_tokens": {
           "$ref": "#/definitions/Tokens"
@@ -3384,13 +4117,17 @@
           "x-go-name": "HermesPercent"
         },
         "registration": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Registration",
+          "x-go-type": "math/big.Int"
         },
         "registration_tokens": {
           "$ref": "#/definitions/Tokens"
         },
         "settlement": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Settlement",
+          "x-go-type": "math/big.Int"
         },
         "settlement_tokens": {
           "$ref": "#/definitions/Tokens"
@@ -3546,7 +4283,10 @@
       ],
       "properties": {
         "balance": {
-          "$ref": "#/definitions/Int"
+          "description": "deprecated",
+          "type": "string",
+          "x-go-name": "Balance",
+          "x-go-type": "math/big.Int"
         },
         "balance_tokens": {
           "$ref": "#/definitions/Tokens"
@@ -3556,7 +4296,9 @@
           "x-go-name": "ChannelAddress"
         },
         "earnings": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Earnings",
+          "x-go-type": "math/big.Int"
         },
         "earnings_per_hermes": {
           "type": "object",
@@ -3569,7 +4311,9 @@
           "$ref": "#/definitions/Tokens"
         },
         "earnings_total": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "EarningsTotal",
+          "x-go-type": "math/big.Int"
         },
         "earnings_total_tokens": {
           "$ref": "#/definitions/Tokens"
@@ -3589,9 +4333,51 @@
           "x-go-name": "RegistrationStatus"
         },
         "stake": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Stake",
+          "x-go-type": "math/big.Int"
         }
       },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "IdentityExportRequestDTO": {
+      "type": "object",
+      "title": "IdentityExportRequest is received in identity export endpoint.",
+      "properties": {
+        "identity": {
+          "type": "string",
+          "x-go-name": "Identity"
+        },
+        "newpassphrase": {
+          "type": "string",
+          "x-go-name": "NewPassphrase"
+        }
+      },
+      "x-go-name": "IdentityExportRequest",
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "IdentityExportResponseDTO": {
+      "type": "object",
+      "title": "EncryptedKeyJSON represents response to IdentityExportRequest.",
+      "properties": {
+        "address": {
+          "type": "string",
+          "x-go-name": "Address"
+        },
+        "crypto": {
+          "$ref": "#/definitions/cryptoJSON"
+        },
+        "id": {
+          "type": "string",
+          "x-go-name": "Id"
+        },
+        "version": {
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "Version"
+        }
+      },
+      "x-go-name": "EncryptedKeyJSON",
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
     "IdentityImportRequest": {
@@ -3647,6 +4433,12 @@
           "type": "string",
           "x-go-name": "Beneficiary"
         },
+        "fee": {
+          "description": "Fee: an agreed amount to pay for registration",
+          "type": "string",
+          "x-go-name": "Fee",
+          "x-go-type": "math/big.Int"
+        },
         "referral_token": {
           "description": "Token: referral token, if the user has one",
           "type": "string",
@@ -3685,11 +4477,16 @@
       "x-go-name": "IdentityUnlockRequest",
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
-    "Int": {
-      "description": "Operations always take pointer arguments (*Int) rather\nthan Int values, and each unique Int value requires\nits own unique *Int pointer. To \"copy\" an Int value,\nan existing (or newly allocated) Int must be set to\na new value using the Int.Set method; shallow copies\nof Ints are not supported and may lead to errors.",
+    "LatestReleaseResponse": {
+      "description": "LatestReleaseResponse latest release info",
       "type": "object",
-      "title": "An Int represents a signed multi-precision integer.\nThe zero value for an Int represents the value 0.",
-      "x-go-package": "math/big"
+      "properties": {
+        "version": {
+          "type": "string",
+          "x-go-name": "Version"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
     "ListIdentitiesResponse": {
       "type": "object",
@@ -3813,6 +4610,12 @@
           "type": "string",
           "x-go-name": "ISP",
           "example": "Telia Lietuva, AB"
+        },
+        "region": {
+          "description": "Node Region",
+          "type": "string",
+          "x-go-name": "Region",
+          "example": "Vilnius region"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -3828,10 +4631,87 @@
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
-    "MonitoringStatus": {
-      "description": "MonitoringStatus enum",
+    "MMNGrantVerificationResponse": {
+      "description": "MMNGrantVerificationResponse message received via redirect from mystnodes.com",
+      "type": "object",
+      "properties": {
+        "api_key": {
+          "type": "string",
+          "x-go-name": "ApiKey"
+        },
+        "is_eligible_for_free_registration": {
+          "type": "boolean",
+          "x-go-name": "IsEligibleForFreeRegistration"
+        },
+        "wallet_address": {
+          "type": "string",
+          "x-go-name": "WalletAddress"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "MMNLinkRedirectResponse": {
+      "description": "MMNLinkRedirectResponse claim link response",
+      "type": "object",
+      "properties": {
+        "link": {
+          "type": "string",
+          "x-go-name": "Link"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "MigrationStatus": {
+      "description": "MigrationStatus status of the migration",
       "type": "string",
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "MigrationStatusResponse": {
+      "description": "MigrationStatusResponse represents status of the migration",
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/definitions/MigrationStatus"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "MonitoringAgentResponse": {
+      "type": "object",
+      "title": "MonitoringAgentResponse reflects amount of connectivity statuses for each service_type.",
+      "properties": {
+        "error": {
+          "type": "string",
+          "x-go-name": "Error"
+        },
+        "statuses": {
+          "$ref": "#/definitions/MonitoringAgentStatuses"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "MonitoringAgentStatuses": {
+      "type": "object",
+      "title": "MonitoringAgentStatuses a object represent a [service_type][status]amount of statuses for each service type.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
       "x-go-package": "github.com/mysteriumnetwork/node/core/node"
+    },
+    "MystnodesSSOLinkResponse": {
+      "description": "MystnodesSSOLinkResponse contains a link to initiate auth via mystnodes",
+      "type": "object",
+      "properties": {
+        "link": {
+          "type": "string",
+          "x-go-name": "Link"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
     "NATType": {
       "description": "NATType represents nat type",
@@ -3857,102 +4737,7 @@
       "type": "object",
       "properties": {
         "status": {
-          "$ref": "#/definitions/MonitoringStatus"
-        }
-      },
-      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
-    },
-    "OrderRequest": {
-      "description": "OrderRequest holds order request details",
-      "type": "object",
-      "properties": {
-        "lightning_network": {
-          "type": "boolean",
-          "x-go-name": "LightningNetwork",
-          "example": false
-        },
-        "myst_amount": {
-          "type": "number",
-          "format": "double",
-          "x-go-name": "MystAmount",
-          "example": 3.14
-        },
-        "pay_currency": {
-          "type": "string",
-          "x-go-name": "PayCurrency",
-          "example": "EUR"
-        }
-      },
-      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
-    },
-    "OrderResponse": {
-      "description": "OrderResponse holds order request details",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "integer",
-          "format": "uint64",
-          "x-go-name": "ID",
-          "example": 1
-        },
-        "identity": {
-          "type": "string",
-          "x-go-name": "Identity",
-          "example": "0x0000000000000000000000000000000000000002"
-        },
-        "myst_amount": {
-          "type": "number",
-          "format": "double",
-          "x-go-name": "MystAmount",
-          "example": 1.1
-        },
-        "pay_amount": {
-          "type": "number",
-          "format": "double",
-          "x-go-name": "PayAmount",
-          "example": 1.1
-        },
-        "pay_currency": {
-          "type": "string",
-          "x-go-name": "PayCurrency",
-          "example": "BTC"
-        },
-        "payment_address": {
-          "type": "string",
-          "x-go-name": "PaymentAddress",
-          "example": "0x0000000000000000000000000000000000000002"
-        },
-        "payment_url": {
-          "type": "string",
-          "x-go-name": "PaymentURL",
-          "example": "http://coingate.com/invoice/4949cf0a-fccb-4cc2-9342-7af1890cc664"
-        },
-        "price_amount": {
-          "type": "number",
-          "format": "double",
-          "x-go-name": "PriceAmount",
-          "example": 1.1
-        },
-        "price_currency": {
-          "type": "string",
-          "x-go-name": "PriceCurrency",
-          "example": "BTC"
-        },
-        "receive_amount": {
-          "type": "number",
-          "format": "double",
-          "x-go-name": "ReceiveAmount",
-          "example": 1.1
-        },
-        "receive_currency": {
-          "type": "string",
-          "x-go-name": "ReceiveCurrency",
-          "example": "BTC"
-        },
-        "status": {
-          "type": "string",
-          "x-go-name": "Status",
-          "example": "pending"
+          "$ref": "#/definitions/Status"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -3998,10 +4783,18 @@
           "x-go-name": "Beneficiary"
         },
         "earnings": {
-          "$ref": "#/definitions/Int"
+          "description": "Current unsettled earnings",
+          "type": "string",
+          "x-go-name": "Earnings",
+          "x-go-type": "math/big.Int",
+          "example": "19449034049997187"
         },
         "earnings_total": {
-          "$ref": "#/definitions/Int"
+          "description": "Earnings of all history",
+          "type": "string",
+          "x-go-name": "EarningsTotal",
+          "x-go-type": "math/big.Int",
+          "example": "19449034049997187"
         },
         "hermes_id": {
           "type": "string",
@@ -4075,6 +4868,11 @@
           "type": "string",
           "x-go-name": "ProjectID",
           "example": "mysteriumvpn, mystnodes"
+        },
+        "state": {
+          "type": "string",
+          "x-go-name": "State",
+          "example": "MO"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -4136,6 +4934,10 @@
           "type": "string",
           "x-go-name": "ReceiveMYST"
         },
+        "state": {
+          "type": "string",
+          "x-go-name": "State"
+        },
         "status": {
           "type": "string",
           "x-go-name": "Status"
@@ -4147,17 +4949,6 @@
         "tax_sub_total": {
           "type": "string",
           "x-go-name": "TaxSubTotal"
-        }
-      },
-      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
-    },
-    "PayoutAddressRequest": {
-      "description": "PayoutAddressRequest payout address request",
-      "type": "object",
-      "properties": {
-        "address": {
-          "type": "string",
-          "x-go-name": "Address"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -4236,6 +5027,150 @@
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
+    "ProviderConsumersCountResponse": {
+      "type": "object",
+      "title": "ProviderConsumersCountResponse reflects a number of unique consumers served during a period of time.",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "Count"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "ProviderEarningsSeriesResponse": {
+      "type": "object",
+      "title": "ProviderEarningsSeriesResponse reflects a earnings series metrics during a period of time.",
+      "properties": {
+        "data": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProviderSeriesItem"
+          },
+          "x-go-name": "Data"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "ProviderSeriesItem": {
+      "description": "ProviderSeriesItem represents a general data series item",
+      "type": "object",
+      "properties": {
+        "timestamp": {
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "Timestamp"
+        },
+        "value": {
+          "type": "string",
+          "x-go-name": "Value"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "ProviderSession": {
+      "type": "object",
+      "title": "ProviderSession contains provided session information.",
+      "properties": {
+        "consumer_country": {
+          "type": "string",
+          "x-go-name": "ConsumerCountry"
+        },
+        "duration_seconds": {
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "DurationSeconds"
+        },
+        "earnings": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "id": {
+          "type": "string",
+          "x-go-name": "ID"
+        },
+        "service_type": {
+          "type": "string",
+          "x-go-name": "ServiceType"
+        },
+        "started_at": {
+          "type": "string",
+          "x-go-name": "StartedAt"
+        },
+        "transferred_bytes": {
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "TransferredBytes"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "ProviderSessionsCountResponse": {
+      "type": "object",
+      "title": "ProviderSessionsCountResponse reflects a number of sessions during a period of time.",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "Count"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "ProviderSessionsResponse": {
+      "type": "object",
+      "title": "ProviderSessionsResponse reflects a list of sessions metrics during a period of time.",
+      "properties": {
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProviderSession"
+          },
+          "x-go-name": "Sessions"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "ProviderSessionsSeriesResponse": {
+      "type": "object",
+      "title": "ProviderSessionsSeriesResponse reflects a sessions data series metrics during a period of time.",
+      "properties": {
+        "data": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProviderSeriesItem"
+          },
+          "x-go-name": "Data"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "ProviderTransferredDataResponse": {
+      "type": "object",
+      "title": "ProviderTransferredDataResponse reflects a number of bytes transferred by provider during a period of time.",
+      "properties": {
+        "transferred_data_bytes": {
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "Bytes"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "ProviderTransferredDataSeriesResponse": {
+      "type": "object",
+      "title": "ProviderTransferredDataSeriesResponse reflects a transferred bytes data series metrics during a period of time.",
+      "properties": {
+        "data": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProviderSeriesItem"
+          },
+          "x-go-name": "Data"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
     "Quality": {
       "type": "object",
       "title": "Quality holds proposal quality metrics.",
@@ -4250,6 +5185,23 @@
           "format": "double",
           "x-go-name": "Latency"
         },
+        "quality": {
+          "type": "number",
+          "format": "double",
+          "x-go-name": "Quality"
+        },
+        "uptime": {
+          "type": "number",
+          "format": "double",
+          "x-go-name": "Uptime"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "QualityInfoResponse": {
+      "type": "object",
+      "title": "QualityInfoResponse reflects a node quality.",
+      "properties": {
         "quality": {
           "type": "number",
           "format": "double",
@@ -4322,66 +5274,8 @@
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
-    "ReportIntercomIssueRequest": {
-      "description": "ReportIntercomIssueRequest params for intercom issue report",
-      "type": "object",
-      "properties": {
-        "description": {
-          "type": "string",
-          "x-go-name": "Description"
-        },
-        "email": {
-          "type": "string",
-          "x-go-name": "Email"
-        },
-        "user_id": {
-          "type": "string",
-          "x-go-name": "UserId"
-        },
-        "user_type": {
-          "type": "string",
-          "x-go-name": "UserType"
-        }
-      },
-      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/endpoints"
-    },
-    "ReportIssueError": {
-      "description": "ReportIssueError issue report error",
-      "type": "object",
-      "properties": {
-        "errors": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "message": {
-                "type": "string",
-                "x-go-name": "Message"
-              }
-            }
-          },
-          "x-go-name": "Errors"
-        }
-      },
-      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/endpoints"
-    },
-    "ReportIssueRequest": {
-      "description": "ReportIssueRequest params for issue report",
-      "type": "object",
-      "properties": {
-        "description": {
-          "type": "string",
-          "x-go-name": "Description"
-        },
-        "email": {
-          "type": "string",
-          "x-go-name": "Email"
-        }
-      },
-      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/endpoints"
-    },
-    "ReportIssueSuccess": {
-      "description": "ReportIssueSuccess successful issue report",
+    "ReportIssueGithubResponse": {
+      "description": "ReportIssueGithubResponse response for github issue creation",
       "type": "object",
       "properties": {
         "issue_id": {
@@ -4419,12 +5313,8 @@
         },
         "options": {
           "description": "options with which service was started. Every service has a unique list of allowed options.",
-          "type": "object",
           "x-go-name": "Options",
-          "example": {
-            "port": 1123,
-            "protocol": "udp"
-          }
+          "example": "{\"port\": 1123, \"protocol\": \"udp\"}"
         },
         "proposal": {
           "$ref": "#/definitions/ProposalDTO"
@@ -4509,12 +5399,8 @@
         },
         "options": {
           "description": "service options. Every service has a unique list of allowed options.",
-          "type": "object",
           "x-go-name": "Options",
-          "example": {
-            "port": 1123,
-            "protocol": "udp"
-          }
+          "example": "{\"port\": 1123, \"protocol\": \"udp\"}"
         },
         "provider_id": {
           "description": "provider identity",
@@ -4628,7 +5514,10 @@
           "example": "Completed"
         },
         "tokens": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Tokens",
+          "x-go-type": "math/big.Int",
+          "example": "500000"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -4711,7 +5600,9 @@
           "x-go-name": "SumDuration"
         },
         "sum_tokens": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "SumTokens",
+          "x-go-type": "math/big.Int"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -4745,7 +5636,8 @@
         "hermes_ids": {
           "type": "array",
           "items": {
-            "$ref": "#/definitions/Address"
+            "type": "string",
+            "x-go-type": "github.com/ethereum/go-ethereum/common.Address"
           },
           "x-go-name": "HermesIDs"
         },
@@ -4767,7 +5659,10 @@
       "title": "SettlementDTO represents the settlement object.",
       "properties": {
         "amount": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Amount",
+          "x-go-type": "math/big.Int",
+          "example": "500000"
         },
         "beneficiary": {
           "type": "string",
@@ -4790,7 +5685,10 @@
           "example": "internal server error"
         },
         "fees": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Fees",
+          "x-go-type": "math/big.Int",
+          "example": "500000"
         },
         "hermes_id": {
           "type": "string",
@@ -4862,6 +5760,11 @@
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
+    "Status": {
+      "description": "Status enum",
+      "type": "string",
+      "x-go-package": "github.com/mysteriumnetwork/node/core/monitoring"
+    },
     "SwitchNodeUIRequest": {
       "description": "SwitchNodeUIRequest request for switching NodeUI version",
       "type": "object",
@@ -4927,7 +5830,9 @@
       "title": "TokenRewardAmount represents a response for token rewards.",
       "properties": {
         "amount": {
-          "$ref": "#/definitions/Int"
+          "type": "string",
+          "x-go-name": "Amount",
+          "x-go-type": "math/big.Int"
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -4951,6 +5856,27 @@
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
+    "TransactorFees": {
+      "type": "object",
+      "title": "TransactorFees represents transactor fees.",
+      "properties": {
+        "decrease_stake": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "registration": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "settlement": {
+          "$ref": "#/definitions/Tokens"
+        },
+        "valid_until": {
+          "type": "string",
+          "format": "date-time",
+          "x-go-name": "ValidUntil"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
     "UI": {
       "description": "UI ui information",
       "type": "object",
@@ -4965,6 +5891,29 @@
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
+    "UserReport": {
+      "description": "UserReport represents user input when submitting an issue report",
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string",
+          "x-go-name": "Description"
+        },
+        "email": {
+          "type": "string",
+          "x-go-name": "Email"
+        },
+        "user_id": {
+          "type": "string",
+          "x-go-name": "UserId"
+        },
+        "user_type": {
+          "type": "string",
+          "x-go-name": "UserType"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/feedback"
     },
     "WithdrawRequestDTO": {
       "type": "object",
@@ -5039,14 +5988,22 @@
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/endpoints"
     },
+    "cipherparamsJSON": {
+      "type": "object",
+      "properties": {
+        "iv": {
+          "type": "string",
+          "x-go-name": "IV"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
+    },
     "configPayload": {
       "type": "object",
       "properties": {
         "data": {
           "type": "object",
-          "additionalProperties": {
-            "type": "object"
-          },
+          "additionalProperties": {},
           "x-go-name": "Data",
           "example": {
             "data": {
@@ -5061,6 +6018,36 @@
         }
       },
       "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/endpoints"
+    },
+    "cryptoJSON": {
+      "type": "object",
+      "properties": {
+        "cipher": {
+          "type": "string",
+          "x-go-name": "Cipher"
+        },
+        "cipherparams": {
+          "$ref": "#/definitions/cipherparamsJSON"
+        },
+        "ciphertext": {
+          "type": "string",
+          "x-go-name": "CipherText"
+        },
+        "kdf": {
+          "type": "string",
+          "x-go-name": "KDF"
+        },
+        "kdfparams": {
+          "type": "object",
+          "additionalProperties": {},
+          "x-go-name": "KDFParams"
+        },
+        "mac": {
+          "type": "string",
+          "x-go-name": "MAC"
+        }
+      },
+      "x-go-package": "github.com/mysteriumnetwork/node/tequilapi/contract"
     },
     "dlStatus": {
       "type": "string",

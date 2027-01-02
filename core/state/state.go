@@ -52,7 +52,7 @@ type publisher interface {
 }
 
 type serviceLister interface {
-	List() map[service.ID]*service.Instance
+	List(includeAll bool) []*service.Instance
 }
 
 type identityProvider interface {
@@ -114,12 +114,8 @@ type proposalPricer interface {
 func NewKeeper(deps KeeperDeps, debounceDuration time.Duration) *Keeper {
 	k := &Keeper{
 		state: &stateEvent.State{
-			Sessions: make([]session.History, 0),
-			Connection: stateEvent.Connection{
-				Session: connectionstate.Status{
-					State: connectionstate.NotConnected,
-				},
-			},
+			Sessions:    make([]session.History, 0),
+			Connections: make(map[string]stateEvent.Connection),
 		},
 		deps: deps,
 	}
@@ -149,23 +145,22 @@ func (k *Keeper) fetchIdentities() []stateEvent.Identity {
 			log.Warn().Err(err).Msgf("Could not get registration status for %s", id.Address)
 			status = registry.Unknown
 		}
-
 		hermesID, err := k.deps.IdentityChannelCalculator.GetActiveHermes(k.deps.ChainID)
 		if err != nil {
 			log.Warn().Err(err).Msgf("Could not retrieve hermesID for %s", id.Address)
 		}
-
 		channelAddress, err := k.deps.IdentityChannelCalculator.GetActiveChannelAddress(k.deps.ChainID, id.ToCommonAddress())
 		if err != nil {
 			log.Warn().Err(err).Msgf("Could not calculate channel address for %s", id.Address)
 		}
-
 		earnings := k.deps.EarningsProvider.GetEarningsDetailed(k.deps.ChainID, id)
+		balance := k.deps.BalanceProvider.GetBalance(k.deps.ChainID, id)
+
 		stateIdentity := stateEvent.Identity{
 			Address:            id.Address,
 			RegistrationStatus: status,
 			ChannelAddress:     channelAddress,
-			Balance:            k.deps.BalanceProvider.GetBalance(k.deps.ChainID, id),
+			Balance:            balance,
 			Earnings:           earnings.Total.UnsettledBalance,
 			EarningsTotal:      earnings.Total.LifetimeBalance,
 			HermesID:           hermesID,
@@ -220,8 +215,8 @@ func (k *Keeper) Subscribe(bus eventbus.Subscriber) error {
 func (k *Keeper) announceState(_ interface{}) {
 	var state stateEvent.State
 	func() {
-		k.lock.Lock()
-		defer k.lock.Unlock()
+		k.lock.RLock()
+		defer k.lock.RUnlock()
 		if err := copier.CopyWithOption(&state, *k.state, copier.Option{DeepCopy: true}); err != nil {
 			panic(err)
 		}
@@ -237,26 +232,31 @@ func (k *Keeper) updateServiceState(_ interface{}) {
 }
 
 func (k *Keeper) updateServices() {
-	services := k.deps.ServiceLister.List()
+	services := k.deps.ServiceLister.List(false)
 	result := make([]contract.ServiceInfoDTO, len(services))
 
 	i := 0
-	for key, v := range services {
+	for _, v := range services {
 		// merge in the connection statistics
-		match, _ := k.getServiceByID(string(key))
+		match, _ := k.getServiceByID(string(v.ID))
 
-		priced, err := k.deps.ProposalPricer.EnrichProposalWithPrice(v.Proposal)
+		proposal := v.CopyProposal()
+		priced, err := k.deps.ProposalPricer.EnrichProposalWithPrice(proposal)
 		if err != nil {
-			log.Warn().Msgf("could not load price for proposal %v(%v)", v.Proposal.ProviderID, v.Proposal.ServiceType)
+			log.Warn().Msgf("could not load price for proposal %v(%v)", proposal.ProviderID, proposal.ServiceType)
 		}
 
+		prop := contract.NewProposalDTO(priced)
+		if match.ConnectionStatistics == nil {
+			match.ConnectionStatistics = &contract.ServiceStatisticsDTO{}
+		}
 		result[i] = contract.ServiceInfoDTO{
-			ID:                   string(key),
+			ID:                   string(v.ID),
 			ProviderID:           v.ProviderID.Address,
 			Type:                 v.Type,
 			Options:              v.Options,
 			Status:               string(v.State()),
-			Proposal:             contract.NewProposalDTO(priced),
+			Proposal:             &prop,
 			ConnectionStatistics: match.ConnectionStatistics,
 		}
 		i++
@@ -390,10 +390,14 @@ func (k *Keeper) consumeConnectionStateEvent(e interface{}) {
 	}
 
 	if evt.State == connectionstate.NotConnected {
-		k.state.Connection = stateEvent.Connection{}
+		delete(k.state.Connections, evt.UUID)
+	} else {
+		conn := k.state.Connections[evt.UUID]
+		conn.Session = evt.SessionInfo
+		k.state.Connections[evt.UUID] = conn
+
+		log.Info().Msgf("Session %s", conn.String())
 	}
-	k.state.Connection.Session = evt.SessionInfo
-	log.Info().Msgf("Session %s", k.state.Connection.String())
 
 	go k.announceStateChanges(nil)
 }
@@ -407,7 +411,9 @@ func (k *Keeper) updateConnectionStats(e interface{}) {
 		return
 	}
 
-	k.state.Connection.Statistics = evt.Stats
+	conn := k.state.Connections[string(evt.UUID)]
+	conn.Statistics = evt.Stats
+	k.state.Connections[evt.UUID] = conn
 
 	go k.announceStateChanges(nil)
 }
@@ -421,7 +427,9 @@ func (k *Keeper) updateConnectionThroughput(e interface{}) {
 		return
 	}
 
-	k.state.Connection.Throughput = evt.Throughput
+	conn := k.state.Connections[evt.UUID]
+	conn.Throughput = evt.Throughput
+	k.state.Connections[evt.UUID] = conn
 
 	go k.announceStateChanges(nil)
 }
@@ -435,8 +443,11 @@ func (k *Keeper) updateConnectionSpending(e interface{}) {
 		return
 	}
 
-	k.state.Connection.Invoice = evt.Invoice
-	log.Info().Msgf("Session %s", k.state.Connection.String())
+	conn := k.state.Connections[evt.UUID]
+	conn.Invoice = evt.Invoice
+	k.state.Connections[evt.UUID] = conn
+
+	log.Info().Msgf("Session %s", conn.String())
 
 	go k.announceStateChanges(nil)
 }
@@ -538,13 +549,29 @@ func (k *Keeper) incrementConnectCount(serviceID string, isSuccess bool) {
 
 // GetState returns the current state
 func (k *Keeper) GetState() (res stateEvent.State) {
-	k.lock.Lock()
-	defer k.lock.Unlock()
+	k.lock.RLock()
+	defer k.lock.RUnlock()
 
 	if err := copier.CopyWithOption(&res, *k.state, copier.Option{DeepCopy: true}); err != nil {
 		panic(err)
 	}
 	return
+}
+
+// GetConnection returns the connection state.
+func (k *Keeper) GetConnection(id string) (state stateEvent.Connection) {
+	k.lock.RLock()
+	defer k.lock.RUnlock()
+
+	for _, state := range k.state.Connections {
+		if len(id) == 0 || id == string(state.Session.SessionID) {
+			return state
+		}
+	}
+
+	state.Session.State = connectionstate.NotConnected
+
+	return state
 }
 
 // Debounce takes in the f and makes sure that it only gets called once if multiple calls are executed in the given interval d.

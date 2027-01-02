@@ -18,6 +18,7 @@
 package pingpong
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -53,13 +54,49 @@ func NewPricer(discoAPI discoAPI) *Pricer {
 			PerCountry: make(map[string]*market.PriceHistory),
 			Defaults: &market.PriceHistory{
 				Current: &market.PriceByType{
-					Residential: &market.Price{
-						PricePerHour: defaultPrice.PricePerHour,
-						PricePerGiB:  defaultPrice.PricePerGiB,
+					Residential: &market.PriceByServiceType{
+						Wireguard: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
+						Scraping: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
+						DataTransfer: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
+						DVPN: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
+						Monitoring: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
 					},
-					Other: &market.Price{
-						PricePerHour: defaultPrice.PricePerHour,
-						PricePerGiB:  defaultPrice.PricePerGiB,
+					Other: &market.PriceByServiceType{
+						Wireguard: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
+						Scraping: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
+						DataTransfer: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
+						DVPN: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
+						Monitoring: &market.Price{
+							PricePerHour: defaultPrice.PricePerHour,
+							PricePerGiB:  defaultPrice.PricePerGiB,
+						},
 					},
 				},
 			},
@@ -70,10 +107,14 @@ func NewPricer(discoAPI discoAPI) *Pricer {
 }
 
 // GetCurrentPrice gets the current price from cache if possible, fetches it otherwise.
-func (p *Pricer) GetCurrentPrice(nodeType string, country string) (market.Price, error) {
+func (p *Pricer) GetCurrentPrice(nodeType string, country string, serviceType string) (market.Price, error) {
 	pricing := p.getPricing()
 
-	return *p.getCurrentByType(pricing, nodeType, country), nil
+	price := p.getCurrentByType(pricing, nodeType, country, serviceType)
+	if price == nil {
+		return market.Price{}, errors.New("no data available")
+	}
+	return *price, nil
 }
 
 func (p *Pricer) getPriceForCountry(pricing market.LatestPrices, country string) *market.PriceHistory {
@@ -84,43 +125,73 @@ func (p *Pricer) getPriceForCountry(pricing market.LatestPrices, country string)
 	return pricing.Defaults
 }
 
-func (p *Pricer) getCurrentByType(pricing market.LatestPrices, nodeType string, country string) *market.Price {
+func (p *Pricer) getCurrentByType(pricing market.LatestPrices, nodeType string, country string, serviceType string) *market.Price {
 	base := p.getPriceForCountry(pricing, country)
+	if base == nil {
+		return nil
+	}
+	return p.getByType(base.Current, nodeType, serviceType)
+}
+
+// getByType returns nil when part of the price data is missing, for example the
+// previous prices of a pricer that never loaded prices from discovery.
+func (p *Pricer) getByType(prices *market.PriceByType, nodeType string, serviceType string) *market.Price {
+	if prices == nil {
+		return nil
+	}
 	switch strings.ToLower(nodeType) {
-	case "residential":
-		return base.Current.Residential
+	case "residential", "cellular":
+		return p.getCurrentByServiceType(prices.Residential, serviceType)
 	default:
-		return base.Current.Other
+		return p.getCurrentByServiceType(prices.Other, serviceType)
 	}
 }
 
-func (p *Pricer) getPreviousByType(pricing market.LatestPrices, nodeType string, country string) *market.Price {
-	base := p.getPriceForCountry(pricing, country)
-	switch strings.ToLower(nodeType) {
-	case "residential":
-		return base.Previous.Residential
-	default:
-		return base.Previous.Other
+func (p *Pricer) getCurrentByServiceType(pricingByServiceType *market.PriceByServiceType, serviceType string) *market.Price {
+	if pricingByServiceType == nil {
+		return nil
 	}
+	switch strings.ToLower(serviceType) {
+	case "wireguard":
+		return pricingByServiceType.Wireguard
+	case "scraping":
+		return pricingByServiceType.Scraping
+	case "dvpn":
+		return pricingByServiceType.DVPN
+	case "monitoring":
+		return pricingByServiceType.Monitoring
+	default:
+		return pricingByServiceType.DataTransfer
+	}
+}
+
+func (p *Pricer) getPreviousByType(pricing market.LatestPrices, nodeType string, country string, serviceType string) *market.Price {
+	base := p.getPriceForCountry(pricing, country)
+	if base == nil {
+		return nil
+	}
+	return p.getByType(base.Previous, nodeType, serviceType)
 }
 
 // IsPriceValid checks if the given price is valid or not.
-func (p *Pricer) IsPriceValid(in market.Price, nodeType string, country string) bool {
+func (p *Pricer) IsPriceValid(in market.Price, nodeType string, country string, serviceType string) bool {
 	if config.GetBool(config.FlagPaymentsDuringSessionDebug) {
 		log.Info().Msg("Payments debug bas been enabled, will agree with any price given")
 		return true
 	}
 
 	pricing := p.getPricing()
-	if p.pricesEqual(p.getCurrentByType(pricing, nodeType, country), in) {
+	if p.pricesEqual(p.getCurrentByType(pricing, nodeType, country, serviceType), in) {
 		return true
 	}
-	if p.pricesEqual(p.getPreviousByType(pricing, nodeType, country), in) {
+	if p.pricesEqual(p.getPreviousByType(pricing, nodeType, country, serviceType), in) {
 		return true
 	}
 
-	// this is the fallback in case loading of prices fails.
-	return p.isCheaperThanDefault(in)
+	// Only the current or previous price is valid. Until prices are loaded from
+	// discovery, the current price is the built-in default, so a node that cannot
+	// reach discovery still accepts consumers using that default.
+	return false
 }
 
 func (p *Pricer) pricesEqual(api *market.Price, local market.Price) bool {
@@ -129,10 +200,6 @@ func (p *Pricer) pricesEqual(api *market.Price, local market.Price) bool {
 	}
 
 	return api.PricePerGiB.Cmp(local.PricePerGiB) == 0 && api.PricePerHour.Cmp(local.PricePerHour) == 0
-}
-
-func (p *Pricer) isCheaperThanDefault(in market.Price) bool {
-	return in.PricePerGiB.Cmp(defaultPrice.PricePerGiB) <= 0 && in.PricePerHour.Cmp(defaultPrice.PricePerHour) <= 0
 }
 
 // Subscribe subscribes to node events.

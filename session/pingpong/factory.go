@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/rs/zerolog/log"
+
 	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/core/connection"
 	"github.com/mysteriumnetwork/node/core/discovery/proposal"
@@ -36,7 +38,6 @@ import (
 	"github.com/mysteriumnetwork/node/session"
 	"github.com/mysteriumnetwork/node/session/mbtime"
 	"github.com/mysteriumnetwork/payments/crypto"
-	"github.com/rs/zerolog/log"
 )
 
 const (
@@ -87,7 +88,7 @@ func InvoiceFactoryCreator(
 			MaxNotPaidInvoice:          maxUnpaidInvoiceValue,
 			LimitNotPaidInvoice:        limitUnpaidInvoiceValue,
 			ChargePeriod:               balanceSendPeriod,
-			LimitChargePeriod:          balanceSendPeriod,
+			LimitChargePeriod:          limitBalanceSendPeriod,
 			ChargePeriodLeeway:         2 * time.Minute,
 			Observer:                   observer,
 		}
@@ -103,15 +104,19 @@ func ExchangeFactoryFunc(
 	totalStorage consumerTotalsStorage,
 	addressProvider addressProvider,
 	eventBus eventbus.EventBus,
-	dataLeewayMegabytes uint64) func(channel p2p.Channel, consumer, provider identity.Identity, hermes common.Address, proposal proposal.PricedServiceProposal, price market.Price) (connection.PaymentIssuer, error) {
-	return func(channel p2p.Channel, consumer, provider identity.Identity, hermes common.Address, proposal proposal.PricedServiceProposal, price market.Price) (connection.PaymentIssuer, error) {
-		invoices, err := invoiceReceiver(channel)
+	dataLeewayMegabytes uint64,
+) func(senderUUID string, channel p2p.Channel, consumer, provider identity.Identity, hermes common.Address, proposal proposal.PricedServiceProposal, price market.Price) (connection.PaymentIssuer, error) {
+	return func(senderUUID string, channel p2p.Channel, consumer, provider identity.Identity, hermes common.Address, proposal proposal.PricedServiceProposal, price market.Price) (connection.PaymentIssuer, error) {
+		receiverStop := make(chan struct{})
+		invoices, err := invoiceReceiver(channel, receiverStop)
 		if err != nil {
 			return nil, err
 		}
 		timeTracker := session.NewTracker(mbtime.Now)
 		deps := InvoicePayerDeps{
+			SenderUUID:                senderUUID,
 			InvoiceChan:               invoices,
+			ReceiverStop:              receiverStop,
 			PeerExchangeMessageSender: NewExchangeSender(channel),
 			ConsumerTotalsStorage:     totalStorage,
 			TimeTracker:               &timeTracker,
@@ -129,8 +134,8 @@ func ExchangeFactoryFunc(
 	}
 }
 
-func invoiceReceiver(channel p2p.ChannelHandler) (chan crypto.Invoice, error) {
-	invoices := make(chan crypto.Invoice)
+func invoiceReceiver(channel p2p.ChannelHandler, stop <-chan struct{}) (chan crypto.Invoice, error) {
+	invoices := make(chan crypto.Invoice, 1)
 
 	channel.Handle(p2p.TopicPaymentInvoice, func(c p2p.Context) error {
 		var msg pb.Invoice
@@ -159,13 +164,22 @@ func invoiceReceiver(channel p2p.ChannelHandler) (chan crypto.Invoice, error) {
 			return fmt.Errorf("could not unmarshal field transactorFee of value %v", transactorFee)
 		}
 
-		invoices <- crypto.Invoice{
+		invoice := crypto.Invoice{
 			AgreementID:    agreementID,
 			AgreementTotal: agreementTotal,
 			TransactorFee:  transactorFee,
 			Hashlock:       msg.GetHashlock(),
 			Provider:       msg.GetProvider(),
 			ChainID:        msg.GetChainID(),
+		}
+		if err := validateInvoiceAmounts(invoice); err != nil {
+			return err
+		}
+
+		select {
+		case invoices <- invoice:
+		case <-stop:
+			return fmt.Errorf("invoice receiver stopped")
 		}
 
 		return nil

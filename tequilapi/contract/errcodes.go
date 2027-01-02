@@ -35,8 +35,10 @@ const (
 	ErrCodeIDBlockchainRegistrationCheck = "err_id_registration_blockchain_status_check"
 	ErrCodeIDRegistrationInProgress      = "err_id_registration_in_progress"
 	ErrCodeIDCalculateAddress            = "err_id_calculate_address"
-	ErrCodeIDSavePayoutAddress           = "err_id_save_payout_invalid_address"
-	ErrCodeIDGetPayoutAddress            = "err_id_get_payout_address"
+	ErrCodeIDSaveBeneficiaryAddress      = "err_id_save_beneficiary_invalid_address"
+	ErrCodeIDGetBeneficiaryAddress       = "err_id_get_beneficiary_address"
+	ErrCodeHermesMigration               = "err_id_check_hermes_migration"
+	ErrCodeCheckHermesMigrationStatus    = "err_id_check_hermes_migration_status"
 
 	// Payment
 
@@ -59,11 +61,12 @@ const (
 
 	// Connection
 
-	ErrCodeConnectionAlreadyExists = "err_connection_already_exists"
-	ErrCodeConnectionCancelled     = "err_connection_cancelled"
-	ErrCodeConnect                 = "err_connect"
-	ErrCodeNoConnectionExists      = "err_no_connection_exists"
-	ErrCodeDisconnect              = "err_disconnect"
+	ErrCodeConnectionAlreadyExists         = "err_connection_already_exists"
+	ErrCodeConnectionCancelled             = "err_connection_cancelled"
+	ErrCodeConnectionPromisedAmountUnknown = "err_connection_promised_amount_unknown"
+	ErrCodeConnect                         = "err_connect"
+	ErrCodeNoConnectionExists              = "err_no_connection_exists"
+	ErrCodeDisconnect                      = "err_disconnect"
 
 	// Feedback
 
@@ -71,9 +74,11 @@ const (
 
 	// MMN
 
-	ErrCodeMMNNodeAlreadyClaimed = "err_mmn_node_already_claimed"
-	ErrCodeMMNAPIKey             = "err_mmn_api_key"
-	ErrCodeMMNRegistration       = "err_mmn_registration"
+	ErrCodeMMNNodeAlreadyClaimed      = "err_mmn_node_already_claimed"
+	ErrCodeMMNAPIKey                  = "err_mmn_api_key"
+	ErrCodeMMNRegistration            = "err_mmn_registration"
+	ErrCodeMMNClaimRedirectURLMissing = "err_mmn_claim_redirect_url_missing"
+	ErrCodeMMNClaimLink               = "err_mmn_claim_link"
 
 	// NAT
 
@@ -86,6 +91,7 @@ const (
 	ErrCodeProposalsDetectLocation = "err_proposals_detect_location"
 	ErrCodeProposalsPrices         = "err_proposals_prices"
 	ErrCodeProposalsPresets        = "err_proposals_presets"
+	ErrCodeProposalsServiceType    = "err_proposals_service_type"
 
 	// Service
 
@@ -106,6 +112,8 @@ const (
 	// Transactor
 
 	ErrCodeTransactorRegistration          = "err_transactor_registration"
+	ErrCodeTransactorFetchFees             = "err_transactor_fetch_fees"
+	ErrCodeTransactorDecreaseStake         = "err_transactor_decrease_stake"
 	ErrCodeTransactorSettleHistory         = "err_transactor_settle_history"
 	ErrCodeTransactorSettleHistoryPaginate = "err_transactor_settle_history_paginate"
 	ErrCodeTransactorWithdraw              = "err_transactor_withdraw"
@@ -118,16 +126,28 @@ const (
 	// Affiliator
 
 	ErrCodeAffiliatorNoReward = "err_affiliator_no_reward"
+	ErrCodeAffiliatorFailed   = "err_affiliator_failed"
 
 	// Other
 
-	ErrCodeActiveHermes      = "err_get_active_hermes"
-	ErrCodeHermesFee         = "err_hermes_fee"
-	ErrCodeHermesSettle      = "err_hermes_settle"
-	ErrCodeHermesSettleAsync = "err_hermes_settle_async"
-	ErrCodeUILocalVersions   = "err_ui_local_versions"
-	ErrCodeUISwitchVersion   = "err_ui_switch_version"
-	ErrCodeUIDownload        = "err_ui_download"
-	ErrCodeUIBundledVersion  = "err_ui_bundled_version"
-	ErrCodeUIUsedVersion     = "err_ui_used_version"
+	ErrCodeActiveHermes                    = "err_get_active_hermes"
+	ErrCodeHermesFee                       = "err_hermes_fee"
+	ErrCodeHermesSettle                    = "err_hermes_settle"
+	ErrCodeHermesSettleAsync               = "err_hermes_settle_async"
+	ErrCodeUILocalVersions                 = "err_ui_local_versions"
+	ErrCodeUISwitchVersion                 = "err_ui_switch_version"
+	ErrCodeUIDownload                      = "err_ui_download"
+	ErrCodeUIBundledVersion                = "err_ui_bundled_version"
+	ErrCodeUIUsedVersion                   = "err_ui_used_version"
+	ErrorCodeProviderSessions              = "err_provider_sessions"
+	ErrorCodeProviderTransferredData       = "err_provider_transferred_data"
+	ErrorCodeProviderSessionsCount         = "err_provider_sessions_count"
+	ErrorCodeProviderConsumersCount        = "err_provider_consumers_count"
+	ErrorCodeProviderEarningsSeries        = "err_provider_earnings_series"
+	ErrorCodeProviderSessionsSeries        = "err_provider_sessions_series"
+	ErrorCodeProviderTransferredDataSeries = "err_provider_transferred_data_series"
+	ErrorCodeProviderQuality               = "err_provider_quality"
+	ErrorCodeProviderActivityStats         = "err_provider_activity_stats"
+	ErrorCodeLatestReleaseInformation      = "err_latest_release_information"
+	ErrorCodeProviderServiceEarnings       = "err_provider_service_earnings"
 )

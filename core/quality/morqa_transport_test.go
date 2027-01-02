@@ -19,7 +19,7 @@ package quality
 
 import (
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/mysteriumnetwork/metrics"
+	"github.com/mysteriumnetwork/node/core/beneficiary"
 	"github.com/mysteriumnetwork/node/core/location/locationstate"
 	"github.com/mysteriumnetwork/node/identity"
 )
@@ -49,7 +50,7 @@ func TestMORQATransport_SendEvent_HandlesSuccess(t *testing.T) {
 	var events metrics.SignedBatch
 
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		body, _ := ioutil.ReadAll(request.Body)
+		body, _ := io.ReadAll(request.Body)
 		_ = proto.Unmarshal(body, &events)
 		response.WriteHeader(http.StatusAccepted)
 	}))
@@ -66,7 +67,9 @@ func TestMORQATransport_SendEvent_HandlesSuccess(t *testing.T) {
 
 	assert.Eventually(t, func() bool {
 		morqa.sendAll()
-
+		if events.Batch == nil {
+			return false
+		}
 		return len(events.Batch.Events) > 0
 	}, 2*time.Second, 10*time.Millisecond)
 
@@ -86,6 +89,35 @@ func TestMORQATransport_SendEvent_HandlesSuccess(t *testing.T) {
 			},
 		},
 		events.Batch.Events[0],
+	)
+}
+
+func TestMORQATransport_MapsBeneficiaryChange(t *testing.T) {
+	mockTransport := buildMockEventsTransport(nil)
+	sender := &Sender{Transport: mockTransport, AppVersion: "test version"}
+
+	sender.sendBeneficiaryChanged(beneficiary.AppEventBeneficiaryChanged{
+		Identity:    "0x1234567890abcdef",
+		Stage:       beneficiary.ChangeStageSubmitted,
+		Previous:    "0xaaa3333333333333333333333333333333333333",
+		Beneficiary: "0x6666666666666666666666666666666666666666",
+	})
+
+	owner, event := mapEventToMetric(mockTransport.sentEvent)
+	assert.Equal(t, "0x1234567890abcdef", owner)
+	assert.Exactly(
+		t,
+		&metrics.Event{
+			IsProvider: true,
+			Metric: &metrics.Event_BeneficiaryChange{
+				BeneficiaryChange: &metrics.BeneficiaryChangePayload{
+					PreviousBeneficiary: "0xaaa3333333333333333333333333333333333333",
+					Beneficiary:         "0x6666666666666666666666666666666666666666",
+					Stage:               "submitted",
+				},
+			},
+		},
+		event,
 	)
 }
 

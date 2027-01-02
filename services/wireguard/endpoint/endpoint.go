@@ -24,6 +24,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
 
+	"github.com/mysteriumnetwork/node/config"
 	wg "github.com/mysteriumnetwork/node/services/wireguard"
 	"github.com/mysteriumnetwork/node/services/wireguard/key"
 	"github.com/mysteriumnetwork/node/services/wireguard/resources"
@@ -32,8 +33,8 @@ import (
 )
 
 // NewConnectionEndpoint returns new connection endpoint instance.
-func NewConnectionEndpoint(resourceAllocator *resources.Allocator) (wg.ConnectionEndpoint, error) {
-	wgClient, err := newWGClient()
+func NewConnectionEndpoint(resourceAllocator *resources.Allocator, wgClientFactory *WgClientFactory) (wg.ConnectionEndpoint, error) {
+	wgClient, err := wgClientFactory.NewWGClient()
 	if err != nil {
 		return nil, err
 	}
@@ -159,6 +160,12 @@ func (ce *connectionEndpoint) Stop() error {
 }
 
 func (ce *connectionEndpoint) cleanAbandonedInterfaces() error {
+	if config.GetBool(config.FlagDVPNMode) {
+		// Do not clean up unknown interfaces in dVPN mode.
+		// There could be several connections at the same time and we should not kill them.
+		return nil
+	}
+
 	ifaces, err := ce.resourceAllocator.AbandonedInterfaces()
 	if err != nil {
 		return err

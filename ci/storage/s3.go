@@ -28,23 +28,20 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/magefile/mage/sh"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
-
-	"github.com/mysteriumnetwork/go-ci/env"
-	"github.com/mysteriumnetwork/node/logconfig"
 )
 
 // Storage wraps AWS S3 client, configures for s3.mysterium.network
-// and provides convenience methods
+// and provides read-only convenience methods.
+// Build artifacts are passed between CI jobs via GitHub Actions artifacts, not S3.
 type Storage struct {
 	*s3.Client
 }
 
 var cacheDir string
 
-const cacheDirPermissions = 0700
+const cacheDirPermissions = 0o700
 
 func init() {
 	var err error
@@ -61,21 +58,19 @@ func init() {
 	}
 }
 
-// NewClient returns *s3.Client, configured to work with https://s3.mysterium.network storage
+// NewClient returns *s3.Client, configured to work with s3 storage
 func NewClient() (*Storage, error) {
 	customResolver := aws.EndpointResolverFunc(func(service, region string) (aws.Endpoint, error) {
 		return aws.Endpoint{
-			URL:           "https://s3.mysterium.network",
+			URL:           "https://hel1.your-objectstorage.com",
 			SigningRegion: region,
 		}, nil
 	})
 
 	cfg, err := config.LoadDefaultConfig(
 		context.TODO(),
-		config.WithRegion("eu-central-1"),
 		config.WithEndpointResolver(customResolver),
 	)
-
 	if err != nil {
 		return nil, err
 	}
@@ -163,96 +158,4 @@ func (s *Storage) GetCacheableFile(bucket string, predicate func(types.Object) b
 	}
 
 	return localFilename, nil
-}
-
-// MakeBucket creates a bucket in s3 for the build (env.BuildNumber)
-func MakeBucket() error {
-	logconfig.Bootstrap()
-	url, err := bucketUrlForBuild()
-	if err != nil {
-		return err
-	}
-	return sh.RunV("bin/s3", "mb", url)
-}
-
-// RemoveBucket removes bucket
-func RemoveBucket() error {
-	logconfig.Bootstrap()
-	url, err := bucketUrlForBuild()
-	if err != nil {
-		return err
-	}
-	return sh.RunV("bin/s3", "rb", "--force", url)
-}
-
-// UploadArtifacts uploads all artifacts to s3 build bucket
-func UploadArtifacts() error {
-	url, err := bucketUrlForBuild()
-	if err != nil {
-		return err
-	}
-	return Sync("build/package", url+"/build-artifacts")
-}
-
-// UploadDockerImages uploads all docker images to s3 build bucket
-func UploadDockerImages() error {
-	url, err := bucketUrlForBuild()
-	if err != nil {
-		return err
-	}
-	return Sync("build/docker-images", url+"/docker-images")
-}
-
-// UploadSingleArtifact uploads a single file to s3 build bucket
-func UploadSingleArtifact(path string) error {
-	url, err := bucketUrlForBuild()
-	if err != nil {
-		return err
-	}
-	return Copy(path, url+"/build-artifacts/")
-}
-
-// DownloadArtifacts downloads all artifacts from s3 build bucket
-func DownloadArtifacts() error {
-	url, err := bucketUrlForBuild()
-	if err != nil {
-		return err
-	}
-	return Sync(url+"/build-artifacts", "build/package")
-}
-
-// DownloadDockerImages fetches image archives from s3 bucket
-func DownloadDockerImages() error {
-	url, err := bucketUrlForBuild()
-	if err != nil {
-		return err
-	}
-	return Sync(url+"/docker-images", "build/docker-images")
-}
-
-// Sync syncs directories and S3 prefixes.
-// Recursively copies new and updated files from the source directory to the destination.
-func Sync(source, target string) error {
-	if err := sh.RunV("bin/s3", "sync", source, target); err != nil {
-		return errors.Wrap(err, "failed to sync artifacts")
-	}
-	log.Info().Msg("S3 sync successful")
-	return nil
-}
-
-// Copy copies a local file or S3 object to another location locally or in S3.
-func Copy(source, target string) error {
-	if err := sh.RunV("bin/s3", "cp", source, target); err != nil {
-		return errors.Wrap(err, "failed to copy artifacts")
-	}
-	log.Info().Msg("S3 copy successful")
-	return nil
-}
-
-func bucketUrlForBuild() (string, error) {
-	if err := env.EnsureEnvVars(env.BuildNumber, env.GithubOwner, env.GithubRepository); err != nil {
-		return "", err
-	}
-	bucket := env.Str(env.GithubOwner) + "-" + env.Str(env.GithubRepository) + "-" + env.Str(env.BuildNumber)
-	return "s3://" + bucket, nil
 }

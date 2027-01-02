@@ -18,50 +18,56 @@
 package config
 
 import (
+	"fmt"
+	"strings"
+	"time"
+
 	"github.com/urfave/cli/v2"
 
 	"github.com/mysteriumnetwork/node/metadata"
 )
 
 var (
-	// FlagLocalnet uses local network.
-	FlagLocalnet = cli.BoolFlag{
-		Name:  "localnet",
-		Usage: "Defines network configuration which expects locally deployed broker and discovery services",
-	}
-	// FlagMainnet uses mainnet network.
-	FlagMainnet = cli.BoolFlag{
-		Name:  "mainnet",
-		Usage: "Defines mainnet configuration",
-		Value: true,
+	// FlagBlockchainNetwork uses specified blockchain network.
+	FlagBlockchainNetwork = cli.StringFlag{
+		Name:  "network",
+		Usage: "Defines default blockchain network configuration",
+		Value: string(Mainnet),
 	}
 	// FlagAPIAddress Mysterium API URL
+	// Deprecated: use FlagDiscoveryAddress
 	FlagAPIAddress = cli.StringFlag{
-		Name:  "api.address",
-		Usage: "URL of Mysterium API",
+		Name:  metadata.FlagNames.MysteriumAPIAddress,
+		Usage: "Deprecated flag. Use `discovery.address` flag instead to specify URL of Discovery API",
 		Value: metadata.DefaultNetwork.MysteriumAPIAddress,
+	}
+	// FlagDiscoveryAddress discovery url
+	FlagDiscoveryAddress = cli.StringFlag{
+		Name:  metadata.FlagNames.DiscoveryAddress,
+		Usage: "URL of Discovery API",
+		Value: metadata.DefaultNetwork.DiscoveryAddress,
 	}
 	// FlagChainID chain id to use
 	FlagChainID = cli.Int64Flag{
-		Name:  "chain-id",
+		Name:  metadata.FlagNames.DefaultChainIDFlag,
 		Usage: "The chain ID to use",
 		Value: metadata.DefaultNetwork.DefaultChainID,
 	}
 	// FlagBrokerAddress message broker URI.
 	FlagBrokerAddress = cli.StringSliceFlag{
-		Name:  "broker-address",
+		Name:  metadata.FlagNames.BrokerAddressesFlag,
 		Usage: "URI of message broker",
 		Value: cli.NewStringSlice(metadata.DefaultNetwork.BrokerAddresses...),
 	}
 	// FlagEtherRPCL1 URL or IPC socket to connect to Ethereum node.
 	FlagEtherRPCL1 = cli.StringSliceFlag{
-		Name:  "ether.client.rpcl1",
+		Name:  metadata.FlagNames.Chain1Flag.EtherClientRPCFlag,
 		Usage: "L1 URL or IPC socket to connect to ethereum node, anything what ethereum client accepts - works",
 		Value: cli.NewStringSlice(metadata.DefaultNetwork.Chain1.EtherClientRPC...),
 	}
 	// FlagEtherRPCL2 URL or IPC socket to connect to Ethereum node.
 	FlagEtherRPCL2 = cli.StringSliceFlag{
-		Name:  "ether.client.rpcl2",
+		Name:  metadata.FlagNames.Chain2Flag.EtherClientRPCFlag,
 		Usage: "L2 URL or IPC socket to connect to ethereum node, anything what ethereum client accepts - works",
 		Value: cli.NewStringSlice(metadata.DefaultNetwork.Chain2.EtherClientRPC...),
 	}
@@ -102,6 +108,24 @@ var (
 		Usage: "Restore connection automatically once it failed",
 		Value: false,
 	}
+	// FlagPriceDropDisconnect disconnects a consumer session once the provider's price falls far enough below the session's starting price.
+	FlagPriceDropDisconnect = cli.BoolFlag{
+		Name:  "price-drop-disconnect.enabled",
+		Usage: "Disconnect a consumer session when the provider's current price falls price-drop-disconnect.percent or more below the price the session started with, so that the next connection pays the lower price",
+		Value: true,
+	}
+	// FlagPriceDropDisconnectPercent sets how far the price has to fall to disconnect a consumer session.
+	FlagPriceDropDisconnectPercent = cli.Float64Flag{
+		Name:  "price-drop-disconnect.percent",
+		Usage: "How far the per-GiB or the per-hour price has to fall, in percent of the session's starting price, to disconnect the session (more than 0, at most 100)",
+		Value: 10,
+	}
+	// FlagPriceDropDisconnectInterval sets how often a consumer session checks the provider's current price.
+	FlagPriceDropDisconnectInterval = cli.DurationFlag{
+		Name:  "price-drop-disconnect.interval",
+		Usage: "How often a consumer session compares the provider's current price with the price it started with, with a unit (for example 30s or 5m), at least 1s",
+		Value: 5 * time.Minute,
+	}
 	// FlagSTUNservers list of STUN server to be used to detect NAT type.
 	FlagSTUNservers = cli.StringSliceFlag{
 		Name:  "stun-servers",
@@ -120,6 +144,12 @@ var (
 		Usage: "Range of UDP listen ports used for connections",
 		Value: "10000:60000",
 	}
+	// FlagReverseConnect asks providers to connect to this consumer instead of NAT hole punching.
+	FlagReverseConnect = cli.BoolFlag{
+		Name:  "p2p.reverse-connect",
+		Usage: "Ask providers to connect to this consumer instead of NAT hole punching, for every service but OpenVPN and QUIC. Enable it only when this host has a public IP and accepts inbound UDP on the udp.ports range. Providers that do not support it connect as before",
+		Value: false,
+	}
 	// FlagTraversal order of NAT traversal methods to be used for providing service.
 	FlagTraversal = cli.StringFlag{
 		Name:  "traversal",
@@ -133,38 +163,59 @@ var (
 		Value:  "echo.mysterium.network:4589",
 		Hidden: true,
 	}
+
+	// FlagStatsReportInterval is interval for consumer connection statistics reporting.
+	// Each connection's invoice payer still gets its connection's statistics at least every second;
+	// OpenVPN connections refresh their byte counts only every interval.
+	FlagStatsReportInterval = cli.DurationFlag{
+		Name:   "stats-report-interval",
+		Usage:  "Duration between consumer connection statistics reports to the session history, quality reports and node state. Each connection's invoice payer still gets its statistics at least every second, but OpenVPN connections refresh their byte counts only every interval",
+		Value:  1 * time.Second,
+		Hidden: true,
+	}
+
+	// FlagDNSListenPort sets the port for listening by DNS service.
+	FlagDNSListenPort = cli.IntFlag{
+		Name:  "dns.listen-port",
+		Usage: "DNS listen port for services",
+		Value: 11253,
+	}
 )
 
 // RegisterFlagsNetwork function register network flags to flag list
 func RegisterFlagsNetwork(flags *[]cli.Flag) {
 	*flags = append(
 		*flags,
-		&FlagLocalnet,
 		&FlagPortMapping,
 		&FlagNATHolePunching,
 		&FlagAPIAddress,
+		&FlagDiscoveryAddress,
 		&FlagBrokerAddress,
 		&FlagEtherRPCL1,
 		&FlagEtherRPCL2,
 		&FlagIncomingFirewall,
 		&FlagOutgoingFirewall,
-		&FlagMainnet,
 		&FlagChainID,
 		&FlagKeepConnectedOnFail,
 		&FlagAutoReconnect,
+		&FlagPriceDropDisconnect,
+		&FlagPriceDropDisconnectPercent,
+		&FlagPriceDropDisconnectInterval,
 		&FlagSTUNservers,
 		&FlagLocalServiceDiscovery,
 		&FlagUDPListenPorts,
+		&FlagReverseConnect,
 		&FlagTraversal,
 		&FlagPortCheckServers,
+		&FlagStatsReportInterval,
+		&FlagDNSListenPort,
 	)
 }
 
 // ParseFlagsNetwork function fills in directory options from CLI context
 func ParseFlagsNetwork(ctx *cli.Context) {
-	Current.ParseBoolFlag(ctx, FlagLocalnet)
-	Current.ParseBoolFlag(ctx, FlagMainnet)
 	Current.ParseStringFlag(ctx, FlagAPIAddress)
+	Current.ParseStringFlag(ctx, FlagDiscoveryAddress)
 	Current.ParseStringSliceFlag(ctx, FlagBrokerAddress)
 	Current.ParseStringSliceFlag(ctx, FlagEtherRPCL1)
 	Current.ParseStringSliceFlag(ctx, FlagEtherRPCL2)
@@ -175,9 +226,68 @@ func ParseFlagsNetwork(ctx *cli.Context) {
 	Current.ParseInt64Flag(ctx, FlagChainID)
 	Current.ParseBoolFlag(ctx, FlagKeepConnectedOnFail)
 	Current.ParseBoolFlag(ctx, FlagAutoReconnect)
+	Current.ParseBoolFlag(ctx, FlagPriceDropDisconnect)
+	Current.ParseFloat64Flag(ctx, FlagPriceDropDisconnectPercent)
+	Current.ParseDurationFlag(ctx, FlagPriceDropDisconnectInterval)
 	Current.ParseStringSliceFlag(ctx, FlagSTUNservers)
 	Current.ParseBoolFlag(ctx, FlagLocalServiceDiscovery)
 	Current.ParseStringFlag(ctx, FlagUDPListenPorts)
+	Current.ParseBoolFlag(ctx, FlagReverseConnect)
 	Current.ParseStringFlag(ctx, FlagTraversal)
 	Current.ParseStringFlag(ctx, FlagPortCheckServers)
+	Current.ParseDurationFlag(ctx, FlagStatsReportInterval)
+	Current.ParseIntFlag(ctx, FlagDNSListenPort)
+}
+
+// BlockchainNetwork defines a blockchain network
+type BlockchainNetwork string
+
+var (
+	// Mainnet defines the mainnet blockchain network
+	Mainnet BlockchainNetwork = "mainnet"
+	// Testnet defines the testnet blockchain network
+	Testnet BlockchainNetwork = "testnet"
+	// Localnet defines the localnet blockchain network
+	Localnet BlockchainNetwork = "localnet"
+)
+
+// ParseBlockchainNetwork parses a string argument into blockchain network
+func ParseBlockchainNetwork(network string) (BlockchainNetwork, error) {
+	if isValidBlockchainNetwork(network) {
+		return BlockchainNetwork(strings.ToLower(network)), nil
+	}
+	return Mainnet, fmt.Errorf("unknown blockchain network: %s", network)
+}
+
+func isValidBlockchainNetwork(network string) bool {
+	parsedNetwork := BlockchainNetwork(strings.ToLower(network))
+	return parsedNetwork.IsMainnet() || parsedNetwork.IsTestnet() || parsedNetwork.IsLocalnet()
+}
+
+// IsMainnet returns whether the blockchain network is mainnet or not
+func (n BlockchainNetwork) IsMainnet() bool {
+	return n == Mainnet
+}
+
+// IsTestnet returns whether the blockchain network is testnet or not
+func (n BlockchainNetwork) IsTestnet() bool {
+	return n == Testnet
+}
+
+// IsLocalnet returns whether the blockchain network is localnet or not
+func (n BlockchainNetwork) IsLocalnet() bool {
+	return n == Localnet
+}
+
+// ParseFlagsBlockchainNetwork function fills in directory options from CLI context
+func ParseFlagsBlockchainNetwork(ctx *cli.Context) {
+	Current.ParseBlockchainNetworkFlag(ctx, FlagBlockchainNetwork)
+}
+
+// RegisterFlagsBlockchainNetwork function registers blockchain network flags to flag list
+func RegisterFlagsBlockchainNetwork(flags *[]cli.Flag) {
+	*flags = append(
+		*flags,
+		&FlagBlockchainNetwork,
+	)
 }

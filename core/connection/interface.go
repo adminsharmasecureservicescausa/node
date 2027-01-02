@@ -39,6 +39,13 @@ type Connection interface {
 	Statistics() (connectionstate.Statistics, error)
 }
 
+// ProviderTunnelIPSource is an optional interface for connections which establish an IP tunnel and
+// can tell the provider address inside it. Connections without such an address (e.g. proxy based
+// ones) don't implement it, their status simply reports no provider tunnel IP.
+type ProviderTunnelIPSource interface {
+	ProviderTunnelIP() string
+}
+
 // StateChannel is the channel we receive state change events on
 type StateChannel chan connectionstate.State
 
@@ -48,6 +55,8 @@ type Manager interface {
 	Connect(consumerID identity.Identity, hermesID common.Address, proposal ProposalLookup, params ConnectParams) error
 	// Status queries current status of connection
 	Status() connectionstate.Status
+	// Stats provides connection statistics information.
+	Stats() connectionstate.Statistics
 	// Disconnect closes established connection, reports error if no connection
 	Disconnect() error
 	// CheckChannel checks if current session channel is alive, returns error on failed keep-alive ping
@@ -62,6 +71,8 @@ type MultiManager interface {
 	Connect(consumerID identity.Identity, hermesID common.Address, proposal ProposalLookup, params ConnectParams) error
 	// Status queries current status of connection
 	Status(n int) connectionstate.Status
+	// Stats provides connection statistics information.
+	Stats(n int) connectionstate.Statistics
 	// Disconnect closes established connection, reports error if no connection
 	Disconnect(n int) error
 	// CheckChannel checks if current session channel is alive, returns error on failed keep-alive ping

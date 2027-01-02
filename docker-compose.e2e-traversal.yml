@@ -2,7 +2,7 @@ version: '3.0'
 
 services:
   morqa:
-    image: mysteriumnetwork/quality-oracle:latest
+    image: mysteriumnetwork/quality-oracle:2.23.0
     command: >
       --bind-addr=:8085
       --prometheus=http://prometheus:9090
@@ -17,8 +17,6 @@ services:
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     dns: 172.30.0.254
     networks:
       public0:
@@ -43,7 +41,7 @@ services:
         ipv4_address: 172.31.0.199
 
   ipify:
-    image: owlab/ipify
+    image: mysteriumnetwork/ipify:1.0.1
     expose:
       - 3000
     cap_add:
@@ -51,8 +49,6 @@ services:
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     dns: 172.30.0.254
     networks:
       public0:
@@ -69,8 +65,6 @@ services:
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     dns: 172.30.0.254
     networks:
       public0:
@@ -91,8 +85,6 @@ services:
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     dns: 172.30.0.254
     networks:
       public0:
@@ -121,29 +113,81 @@ services:
       public1:
         ipv4_address: 172.31.0.201
 
-  discovery:
-    image: mysteriumnetwork/discovery:2.2.0
+  discovery-service:
+    image: mysteriumnetwork/discovery:2.27.0
+    expose:
+      - 8081
+    environment:
+      - PORT=8081
+      - DB_DSN=postgresql://discovery:discovery@db:5432/discovery
+      - QUALITY_ORACLE_URL=http://morqa:8085
+      - BROKER_URL=broker-real:4222
+      - UNIVERSE_JWT_SECRET=suchsecret
+      - REDIS_ADDRESS=redis:6379
+      - BADGER_ADDRESS=http://badger:1234
+      - QUALITY_CACHE_TTL=20m
+      - LOCATION_ADDRESS="badurl"
     depends_on:
       - db
       - redis
       - http-mock
-    expose:
-      - 8080
     cap_add:
       - NET_ADMIN
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
+    dns: 172.30.0.254
+    networks:
+      public0:
+        ipv4_address: 172.30.0.214
+      public1:
+        ipv4_address: 172.31.0.214
+
+  discovery:
+    image: nginx:latest
+    expose:
+      - 8080
+    volumes:
+      - ./e2e/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - discovery-service
+      - discovery-pricer
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      - net.ipv4.conf.default.rp_filter=0
+      - net.ipv4.conf.all.rp_filter=0
+    dns: 172.30.0.254
+    networks:
+      public0:
+        ipv4_address: 172.30.0.215
+      public1:
+        ipv4_address: 172.31.0.215
+
+  discovery-pricer:
+    image: mysteriumnetwork/discovery-pricer:2.27.0
+    expose:
+      - 8091
     environment:
-      - PORT=8080
+      - PORT=8091
       - DB_DSN=postgresql://discovery:discovery@db:5432/discovery
       - QUALITY_ORACLE_URL=http://morqa:8085
-      - BROKER_URL=broker
+      - BROKER_URL=broker-real:4222
       - REDIS_ADDRESS=redis:6379
       - UNIVERSE_JWT_SECRET=suchsecret
       - BADGER_ADDRESS=http://badger:1234
+      - QUALITY_CACHE_TTL=20m
+      - LOCATION_ADDRESS="badurl"
+      - SENTINEL_URL="https://sentinel.mysterium.network"
+    depends_on:
+      - db
+      - redis
+      - http-mock
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      - net.ipv4.conf.default.rp_filter=0
+      - net.ipv4.conf.all.rp_filter=0
     dns: 172.30.0.254
     networks:
       public0:
@@ -153,17 +197,15 @@ services:
 
   # private blockchain
   ganache:
-    image: trufflesuite/ganache:v7.0.3
+    image: trufflesuite/ganache:v7.3.2
     expose:
       - 8545
     command: >
-      --chain.chainId 5 --chain.networkId 5 --mnemonic "amused glory pen avocado toilet dragon entry kitchen cliff retreat canyon danger"
+      --chain.chainId 5 --chain.networkId 5 --wallet.mnemonic "amused glory pen avocado toilet dragon entry kitchen cliff retreat canyon danger"
     dns: 172.30.0.254
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     networks:
       public0:
         ipv4_address: 172.30.0.202
@@ -171,17 +213,15 @@ services:
         ipv4_address: 172.31.0.202
 
   ganache2:
-    image: trufflesuite/ganache:v7.0.3
+    image: trufflesuite/ganache:v7.3.2
     expose:
       - 8545
     command: >
-      --chain.chainId 80001 --chain.networkId 80001 --mnemonic "amused glory pen avocado toilet dragon entry kitchen cliff retreat canyon danger"
+      --chain.chainId 80001 --chain.networkId 80001 --wallet.mnemonic "amused glory pen avocado toilet dragon entry kitchen cliff retreat canyon danger"
     dns: 172.30.0.254
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     networks:
       public0:
         ipv4_address: 172.30.0.209
@@ -197,8 +237,6 @@ services:
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     networks:
       public0:
         ipv4_address: 172.30.0.207
@@ -206,13 +244,11 @@ services:
         ipv4_address: 172.31.0.207
 
   http-mock:
-    image: mockserver/mockserver:mockserver-5.11.2
+    image: mockserver/mockserver:mockserver-5.15.0
     dns: 172.30.0.254
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     ports:
       - 9999:1080
     networks:
@@ -223,19 +259,18 @@ services:
 
 
   transactordatabase:
-    image: 'mongo:4.2.3'
-    environment:
-      - MONGO_INITDB_ROOT_PASSWORD=root
-      - MONGO_INITDB_ROOT_USERNAME=root
-      - MONGO_INITDB_DATABASE=transactor
-      - MONGO_NON_ROOT_USERNAME=transactor
-      - MONGO_NON_ROOT_PASSWORD=transactor
+    image: postgres:13-alpine
     expose:
-      - 27017
-      - 27018
-      - 27019
-    volumes:
-      - ./e2e/mongo-init.e2e.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+      - 5432
+    environment:
+      - POSTGRES_USER=transactor
+      - POSTGRES_DB=transactor
+      - POSTGRES_PASSWORD=transactor
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     dns: 172.30.0.254
     networks:
       public0:
@@ -244,31 +279,19 @@ services:
         ipv4_address: 172.31.0.210
 
   transactor-sidecar:
-    image: mysteriumnetwork/transactor-sidecar:2.7.4
+    image: mysteriumnetwork/transactor-sidecar:3.0.10
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     depends_on:
       - transactordatabase
       - redis
       - http-mock
     command: >
-      "/usr/bin/sidecar"
-      -redisAddress="redis:6379"
-      -MongoUser=transactor
-      -MongoPass=transactor
-      -MongoHost=transactordatabase:27017
-      -MongoDatabase=transactor
-      -MongoReplSet ""
-      -geckoUrl=http://http-mock:1080/gecko
-      -ethStaticGasPrice=0.001
-      -maticStaticGasPrice=0.001
-      -gasPriceUpdateInterval 2s
-      -gasStationOverrideChainsEth ""
-      -gasStationOverrideChainsMatic ""
-      -feeUpdateInterval 2s
+      /usr/bin/sidecar
+      -configPaths=/transactor/sidecar_config.yaml
+    volumes:
+      - ./e2e/transactor:/transactor
     dns: 172.30.0.254
     networks:
       public0:
@@ -277,7 +300,7 @@ services:
         ipv4_address: 172.31.0.212
 
   transactor:
-    image: mysteriumnetwork/transactor:2.7.4
+    image: mysteriumnetwork/transactor:3.0.10
     environment:
       PORT: 8888
     expose:
@@ -285,8 +308,6 @@ services:
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     depends_on:
       - ganache
       - redis
@@ -295,30 +316,10 @@ services:
       - http-mock
       - transactor-sidecar
     command: >
-      -settlementThrottleTime=1ms
-      -chain1RPCEndpoint http://ganache:8545
-      -chain1ChainID 5
-      -stakeAmount 62000000000000000000
-      -topUpAmount 7000000000000000000
-      -chain2MystSCAddress 0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      -chain2Registries 0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      -chain2RPCEndpoint ws://ganache2:8545
-      -chain2ChainID 80001
-      -registrationGasLimit=450000
-      -settlementCheckInterval=50ms
-      -chain1MystSCAddress 0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      -chain1Registries 0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      -ourIdentity 0x3d2cdbab09d2c8d613556769f37b47c82a5e13bf
-      -balanceCheckInterval 1s
-      -MongoUser transactor
-      -MongoPass transactor
-      -MongoHost transactordatabase:27017
-      -MongoReplSet ""
-      -freeRegistration=true
-      -redisAddress "redis:6379"
-      -hermesesWithEnabledWithdrawals 0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
+      -configPaths=/transactor/config.yaml
     volumes:
       - ./e2e/blockchain/keystore:/keystore
+      - ./e2e/transactor:/transactor
     dns: 172.30.0.254
     networks:
       public0:
@@ -335,8 +336,6 @@ services:
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     depends_on:
       - ganache
       - redis
@@ -346,20 +345,20 @@ services:
       - pilvytis-mock
     command: >
       -identityPassphrase ""
-      -Chain1Myst 0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
+      -Chain1Myst 0xaa9c4e723609cb913430143fbc86d3cbe7adca21
       -Chain1RPCEndpoint http://ganache:8545
       -Chain1ChainID 5
       -transactorBaseUri "http://transactor:8888/api/v1/"
-      -Chain1chImplementation 0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      -Chain1Registry 0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
+      -Chain1chImplementation 0x599d43715df3070f83355d9d90ae62c159e62a75
+      -Chain1Registry 0x427c2bad22335710aec5e477f3e3adcd313a9bcb
       -operator 0x354bd098b4ef8c9e70b7f21be2d455df559705d7
-      -Chain1HermesAddress 0x599d43715DF3070f83355D9D90AE62c159E62A75
-      -Chain2Myst 0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
+      -Chain1HermesAddress 0x241f6e1d0bb17f45767dc60a6bd3d21cdb543a0c
+      -Chain2Myst 0xaa9c4e723609cb913430143fbc86d3cbe7adca21
       -Chain2RPCEndpoint ws://ganache2:8545
       -Chain2ChainID 80001
-      -Chain2chImplementation 0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      -Chain2Registry 0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      -Chain2HermesAddress 0x599d43715DF3070f83355D9D90AE62c159E62A75
+      -Chain2chImplementation 0x599d43715df3070f83355d9d90ae62c159e62a75
+      -Chain2Registry 0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      -Chain2HermesAddress 0x241f6e1d0bb17f45767dc60a6bd3d21cdb543a0c
       -MongoReplSet rs0
       -keystoreDir /keystore
       -bcDataRefreshInterval 1ns
@@ -380,10 +379,10 @@ services:
         ipv4_address: 172.30.0.204
       public1:
         ipv4_address: 172.31.0.204
-  
+
   pilvytis-mock:
     image: wiremock/wiremock:2.32.0
-    expose: 
+    expose:
       - 8080
     volumes:
       - ./e2e/pilvytis:/home/wiremock
@@ -395,7 +394,7 @@ services:
         ipv4_address: 172.31.0.213
 
   redis:
-    image: bitnami/redis:5.0.8
+    image: redis:6.2.14
     container_name: 'hermes_redis'
     expose:
       - 6379
@@ -458,11 +457,12 @@ services:
     command: >
       --discovery.ping=1s
       --discovery.fetch=1s
-      --chains.1.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      --chains.1.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      --chains.1.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      --chains.1.hermes=0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
-      --chains.1.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
+      --chains.1.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
+      --chains.1.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      --chains.1.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
+      --chains.1.hermes=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
+      --chains.1.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.1.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
       --transactor.address=http://transactor:8888/api/v1
       --ip-detector=http://ipify:3000/?format=json
       --location.type=manual
@@ -470,12 +470,13 @@ services:
       --broker-address=broker
       --tequilapi.address=0.0.0.0
       --tequilapi.allowed-hostnames=.
-      --api.address=http://discovery:8080/api/v3
-      --chains.2.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      --chains.2.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      --chains.2.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      --chains.2.hermes=0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
-      --chains.2.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
+      --discovery.address=http://discovery:8080/api/v4
+      --chains.2.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
+      --chains.2.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      --chains.2.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
+      --chains.2.hermes=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
+      --chains.2.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.2.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
       --chains.2.chainID=80001
       --chain-id=80001
       --ether.client.rpcl2=ws://ganache2:8545
@@ -494,12 +495,10 @@ services:
         ipv4_address: 10.100.1.105
 
   hermes2:
-    image: mysteriumnetwork/hermes:2.3.17
+    image: mysteriumnetwork/hermes:3.3.15
     sysctls:
       - net.ipv4.conf.default.rp_filter=0
       - net.ipv4.conf.all.rp_filter=0
-      - net.ipv4.conf.eth0.rp_filter=0
-      - net.ipv4.conf.eth1.rp_filter=0
     environment:
       LOG_LEVEL: trace
     expose:
@@ -508,37 +507,12 @@ services:
       - ganache
       - ganache2
       - redis
-      - mongodb
       - transactor
     command: >
-      -identityPassphrase ""
-      -Chain1Myst 0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      -Chain1RPCEndpoint http://ganache:8545
-      -Chain1ChainID 5
-      -Chain1HermesAddress 0x599d43715DF3070f83355D9D90AE62c159E62A75
-      -Chain2Myst 0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      -Chain2RPCEndpoint ws://ganache2:8545
-      -Chain2ChainID 80001
-      -Chain2Registry 0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      -Chain2HermesAddress 0x599d43715DF3070f83355D9D90AE62c159E62A75
-      -Chain2chImplementation 0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      -Chain1Registry 0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      -operator 0x761f2bb3e7ad6385a4c7833c5a26a8ddfdabf9f3
-      -Chain1chImplementation 0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      -keystoreDir /keystore
-      -bcDataRefreshInterval 1ns
-      -MongoUser hermes2
-      -MongoPass hermes2
-      -MongoReplSet rs0
-      -transactorBaseUri "http://transactor:8888/api/v1/"
-      -MongoHost "mongodb:27017"
-      -MongoDatabase hermes2
-      -MongoReplSet ""
-      -redisAddress "redis:6379"
-      -bindAddr "0.0.0.0:8889"
-      -pilvytisBaseURL http://pilvytis-mock:8080
+      -configPaths=/hermes/config.yaml
     volumes:
       - ./e2e/blockchain/keystore:/keystore
+      - ./e2e/hermes:/hermes
     dns: 172.30.0.254
     networks:
       public0:
@@ -571,28 +545,30 @@ services:
       --discovery.ping=1s
       --discovery.fetch=1s
       --payments.bc.timeout=1s
-      --chains.1.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
+      --chains.1.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
       --ip-detector=http://ipify:3000/?format=json
       --location.type=manual \
       --log-level=debug
       --broker-address=broker
       --tequilapi.address=0.0.0.0
       --tequilapi.allowed-hostnames=.
-      --api.address=http://discovery:8080/api/v3
-      --chains.2.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      --chains.2.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      --chains.2.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      --chains.2.hermes=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7
-      --chains.2.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
+      --discovery.address=http://discovery:8080/api/v4
+      --chains.2.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
+      --chains.2.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      --chains.2.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
+      --chains.2.hermes=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.2.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.2.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
       --chains.2.chainID=80001
       --chain-id=80001
       --ether.client.rpcl2=ws://ganache2:8545
       --ether.client.rpcl1=http://ganache:8545
       --keystore.lightweight
-      --chains.1.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      --chains.1.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      --chains.1.hermes=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7
-      --chains.1.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
+      --chains.1.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      --chains.1.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
+      --chains.1.hermes=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.1.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.1.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
       --transactor.address=http://transactor:8888/api/v1
       --quality.address=http://morqa:8085/api/v3
       --firewall.killSwitch.always
@@ -631,11 +607,12 @@ services:
     command: >
       --discovery.ping=1s
       --discovery.fetch=1s
-      --chains.1.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      --chains.1.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      --chains.1.hermes=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7
-      --chains.1.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
-      --chains.1.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
+      --chains.1.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      --chains.1.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
+      --chains.1.hermes=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.1.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.1.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
+      --chains.1.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
       --transactor.address=http://transactor:8888/api/v1
       --ip-detector=http://ipify:3000/?format=json
       --location.type=manual
@@ -643,12 +620,13 @@ services:
       --broker-address=broker
       --tequilapi.address=0.0.0.0
       --tequilapi.allowed-hostnames=.
-      --api.address=http://discovery:8080/api/v3
-      --chains.2.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      --chains.2.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      --chains.2.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      --chains.2.hermes=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7
-      --chains.2.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
+      --discovery.address=http://discovery:8080/api/v4
+      --chains.2.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
+      --chains.2.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      --chains.2.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
+      --chains.2.hermes=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.2.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.2.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
       --chains.2.chainID=80001
       --chain-id=80001
       --ether.client.rpcl2=ws://ganache2:8545
@@ -692,20 +670,22 @@ services:
       --discovery.ping=1s
       --discovery.fetch=1s
       --discovery.type api --discovery.type broker
-      --chains.1.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      --chains.1.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      --chains.1.hermes=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7
-      --chains.1.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
+      --chains.1.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
+      --chains.1.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      --chains.1.hermes=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.1.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.1.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
       --transactor.address=http://transactor:8888/api/v1
-      --chains.1.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
+      --chains.1.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
       --ip-detector=http://ipify:3000/?format=json
       --location.type=manual
       --log-level=debug
-      --chains.2.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      --chains.2.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      --chains.2.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      --chains.2.hermes=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7
-      --chains.2.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
+      --chains.2.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
+      --chains.2.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      --chains.2.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
+      --chains.2.hermes=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.2.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.2.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
       --chains.2.chainID=80001
       --chain-id=80001
       --broker-address=broker
@@ -713,7 +693,7 @@ services:
       --tequilapi.allowed-hostnames=.
       --ether.client.rpcl2=ws://ganache2:8545
       --ether.client.rpcl1=http://ganache:8545
-      --api.address=http://discovery:8080/api/v3
+      --discovery.address=http://discovery:8080/api/v4
       --keystore.lightweight
       --firewall.killSwitch.always
       --quality.address=http://morqa:8085/api/v3
@@ -755,7 +735,7 @@ services:
     command: >
       --discovery.ping=1s
       --discovery.fetch=1s
-      --chains.1.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
+      --chains.1.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
       --ip-detector=http://ipify:3000/?format=json
       --location.type=manual
       --location.country=e2e-land
@@ -763,26 +743,27 @@ services:
       --tequilapi.address=0.0.0.0
       --tequilapi.allowed-hostnames=.
       --firewall.protected.networks=""
-      --chains.1.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
+      --chains.1.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
       --chains.1.chainID=5
-      --chains.1.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      --chains.1.hermes=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7
-      --chains.1.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
-      --chains.2.myst=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665
-      --chains.2.registry=0x241F6e1d0bB17f45767DC60A6Bd3D21Cdb543a0c
-      --chains.2.channelImplementation=0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21
-      --chains.2.hermes=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7
-      --chains.2.knownHermeses=0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7,0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed
+      --chains.1.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
+      --chains.1.hermes=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.1.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.1.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
+      --chains.2.myst=0xaa9c4e723609cb913430143fbc86d3cbe7adca21
+      --chains.2.registry=0x427c2bad22335710aec5e477f3e3adcd313a9bcb
+      --chains.2.channelImplementation=0x599d43715df3070f83355d9d90ae62c159e62a75
+      --chains.2.hermes=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.2.knownHermeses=0xd68defb97d0765741f8ecf179df2f9564e1466a3
+      --chains.2.knownHermeses=0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50
       --chains.2.chainID=80001
       --chain-id=80001
       --ether.client.rpcl2=ws://ganache2:8545
       --ether.client.rpcl1=http://ganache:8545
       --firewall.protected.networks=""
-      --api.address=http://discovery:8080/api/v3
+      --discovery.address=http://discovery:8080/api/v4
       --transactor.address=http://transactor:8888/api/v1
       --keystore.lightweight
       --log-level=debug
-      --payments.hermes.promise.threshold=100
       --quality.address=http://morqa:8085/api/v3
       --payments.provider.invoice-frequency=1s
       --access-policy.address=http://trust:8080/api/v1/access-policies/
@@ -796,7 +777,7 @@ services:
       --agreed-terms-and-conditions
       --identity=0xd1a23227bd5ad77f36ba62badcb78a410a1db6c5
       --identity.passphrase=localprovider
-      openvpn,wireguard,noop
+      --active-services=openvpn,noop,wireguard
     dns: 172.31.0.254
     networks:
       priv0:

@@ -9,11 +9,11 @@ exec /node/build/myst/myst \
   --runtime-dir=/var/run/mysterium-node \
   --tequilapi.address=0.0.0.0 \
   --log-level=debug \
-  --payments.mystscaddress=0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665 \
+  --payments.mystscaddress=0xaa9c4e723609cb913430143fbc86d3cbe7adca21 \
   --ip-detector=http://ipify:3000/?format=json \
   --location.type=manual \
   --broker-address=broker \
-  --api.address=http://discovery:8080/api/v3 \
+  --discovery.address=http://discovery:8080/api/v4 \
   --ether.client.rpc=http://ganache:8545 \
   --keystore.lightweight \
   --transactor.channel-implementation=0x599d43715DF3070f83355D9D90AE62c159E62A75 \

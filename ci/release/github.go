@@ -19,16 +19,17 @@ package release
 
 import (
 	"fmt"
-	"io/ioutil"
+	"os"
 	"path"
 	"time"
 
+	"github.com/mysteriumnetwork/go-ci/job"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
 
+	gogithub "github.com/google/go-github/v28/github"
 	"github.com/mysteriumnetwork/go-ci/env"
 	"github.com/mysteriumnetwork/go-ci/github"
-	"github.com/mysteriumnetwork/node/ci/storage"
 	"github.com/mysteriumnetwork/node/logconfig"
 )
 
@@ -40,9 +41,11 @@ type releaseGithubOpts struct {
 	createTag  bool
 }
 
-// release releases build/package files to github
+// releaseGithub releases build/package files to github.
+// The files are expected to be downloaded from the workflow run artifacts beforehand.
 func releaseGithub(opts *releaseGithubOpts) error {
-	if err := storage.DownloadArtifacts(); err != nil {
+	// Check before tagging, so a partial artifact set fails the job instead of publishing an incomplete release.
+	if err := ensureFiles(packageDir, expectedPackages(env.Str(env.BuildVersion))); err != nil {
 		return err
 	}
 
@@ -51,14 +54,19 @@ func releaseGithub(opts *releaseGithubOpts) error {
 		return err
 	}
 
-	artifactFilenames, err := ioutil.ReadDir("build/package")
+	artifactFilenames, err := os.ReadDir(packageDir)
 	if err != nil {
 		return err
 	}
 
 	for _, f := range artifactFilenames {
-		p := path.Join("build/package", f.Name())
+		p := path.Join(packageDir, f.Name())
 		err := release.UploadAsset(p)
+		var githubErr *gogithub.ErrorResponse
+		if errors.As(err, &githubErr) && len(githubErr.Errors) == 1 && githubErr.Errors[0].Code == "already_exists" {
+			log.Info().Msg("Release artifact already exists: " + f.Name())
+			continue
+		}
 		if err != nil {
 			return errors.Wrap(err, "could not upload artifact "+p)
 		}
@@ -85,20 +93,18 @@ func tagReleaseGithub(opts *releaseGithubOpts) (*github.Release, error) {
 func ReleaseGithubSnapshot() error {
 	logconfig.Bootstrap()
 
-	err := env.EnsureEnvVars(
+	if err := env.EnsureEnvVars(
 		env.SnapshotBuild,
 		env.GithubOwner,
 		env.GithubSnapshotRepository,
 		env.BuildVersion,
 		env.GithubAPIToken,
-	)
-	if err != nil {
+	); err != nil {
 		return err
 	}
-	if !env.Bool(env.SnapshotBuild) {
-		log.Info().Msg("Not a snapshot build, skipping ReleaseGithubSnapshot action...")
-		return nil
-	}
+	job.Precondition(func() bool {
+		return env.Bool(env.SnapshotBuild)
+	})
 
 	return releaseGithub(&releaseGithubOpts{
 		owner:      env.Str(env.GithubOwner),
@@ -113,19 +119,16 @@ func ReleaseGithubSnapshot() error {
 func ReleaseGithubNightly() error {
 	logconfig.Bootstrap()
 
-	err := env.EnsureEnvVars(
+	if err := env.EnsureEnvVars(
 		env.GithubOwner,
 		env.BuildVersion,
 		env.GithubAPIToken,
-	)
-	if err != nil {
+	); err != nil {
 		return err
 	}
-
-	if !env.Bool("NIGHTLY_BUILD") {
-		log.Info().Msg("Not a nightly build, skipping ReleaseGithubNightly action...")
-		return nil
-	}
+	job.Precondition(func() bool {
+		return env.Bool("NIGHTLY_BUILD")
+	})
 
 	return releaseGithub(&releaseGithubOpts{
 		owner:      env.Str(env.GithubOwner),
@@ -140,22 +143,20 @@ func ReleaseGithubNightly() error {
 func ReleaseGithubTag() error {
 	logconfig.Bootstrap()
 
-	err := env.EnsureEnvVars(
+	if err := env.EnsureEnvVars(
 		env.SnapshotBuild,
 		env.GithubOwner,
 		env.GithubRepository,
 		env.BuildVersion,
 		env.GithubAPIToken,
-	)
-	if err != nil {
+	); err != nil {
 		return err
 	}
-	if !env.Bool(env.TagBuild) {
-		log.Info().Msg("Not a tag build, skipping ReleaseGithubTag action...")
-		return nil
-	}
+	job.Precondition(func() bool {
+		return env.Bool(env.TagBuild)
+	})
 
-	err = releaseGithub(&releaseGithubOpts{
+	err := releaseGithub(&releaseGithubOpts{
 		owner:      env.Str(env.GithubOwner),
 		repository: env.Str(env.GithubRepository),
 		version:    env.Str(env.BuildVersion),

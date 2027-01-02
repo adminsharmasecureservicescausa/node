@@ -18,12 +18,12 @@
 package ui
 
 import (
-	"io/ioutil"
 	"net/http"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/mysteriumnetwork/node/core/auth"
 	"github.com/mysteriumnetwork/node/ui/versionmanager"
 
 	"github.com/mysteriumnetwork/node/requests"
@@ -38,9 +38,13 @@ func (j *jwtAuth) ValidateToken(token string) (bool, error) {
 	return false, nil
 }
 
+func (j *jwtAuth) RenewToken(token string) (*auth.JWT, error) {
+	return nil, nil
+}
+
 func Test_Server_ServesHTML(t *testing.T) {
 	// given
-	tmpDIr, err := ioutil.TempDir("", "nodeuiversiontest")
+	tmpDIr, err := os.MkdirTemp("", "nodeuiversiontest")
 	assert.NoError(t, err)
 	defer os.Remove(tmpDIr)
 

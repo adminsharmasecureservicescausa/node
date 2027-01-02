@@ -18,15 +18,15 @@
 package config
 
 import (
-	"io/ioutil"
 	"math/big"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/mysteriumnetwork/node/eventbus"
-	"github.com/mysteriumnetwork/node/utils/jsonutil"
+	"github.com/mysteriumnetwork/node/metadata"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cast"
@@ -85,11 +85,9 @@ func (cfg *Config) LoadUserConfig(location string) error {
 	if err != nil {
 		return errors.Wrap(err, "failed to decode configuration file")
 	}
-	cfgJson, err := jsonutil.ToJson(cfg.user)
-	if err != nil {
-		return err
-	}
-	log.Info().Msg("User configuration loaded: \n" + cfgJson)
+	// Do not log the configuration contents. User configuration contains
+	// credentials (for example mmn.api-key) which must never reach logs.
+	log.Info().Msg("User configuration loaded")
 	return nil
 }
 
@@ -106,15 +104,12 @@ func (cfg *Config) SaveUserConfig() error {
 	if err != nil {
 		return errors.Wrap(err, "failed to write configuration as toml")
 	}
-	err = ioutil.WriteFile(cfg.userConfigLocation, []byte(out.String()), 0700)
+	err = os.WriteFile(cfg.userConfigLocation, []byte(out.String()), 0700)
 	if err != nil {
 		return errors.Wrap(err, "failed to write configuration to file")
 	}
-	cfgJson, err := jsonutil.ToJson(cfg.user)
-	if err != nil {
-		return err
-	}
-	log.Info().Msg("User configuration written: \n" + cfgJson)
+	// Do not log the configuration contents. See LoadUserConfig.
+	log.Info().Msg("User configuration written")
 	return nil
 }
 
@@ -212,17 +207,35 @@ func (cfg *Config) Get(key string) interface{} {
 	defer cfg.mu.RUnlock()
 	cliValue := SearchMap(cfg.cli, segments)
 	if cliValue != nil {
-		log.Debug().Msgf("Returning CLI value %v:%v", key, cliValue)
+		logConfigValue("CLI", key, cliValue)
 		return copyValue(cliValue)
 	}
 	userValue := SearchMap(cfg.user, segments)
 	if userValue != nil {
-		log.Debug().Msgf("Returning user config value %v:%v", key, userValue)
+		logConfigValue("user config", key, userValue)
 		return copyValue(userValue)
 	}
 	defaultValue := SearchMap(cfg.defaults, segments)
-	log.Trace().Msgf("Returning default value %v:%v", key, defaultValue)
+	if isSensitiveConfigKey(key) {
+		log.Trace().Msgf("Returning default value %v:[REDACTED]", key)
+	} else {
+		log.Trace().Msgf("Returning default value %v:%v", key, defaultValue)
+	}
 	return copyValue(defaultValue)
+}
+
+func logConfigValue(source, key string, value interface{}) {
+	if isSensitiveConfigKey(key) {
+		log.Debug().Msgf("Returning %s value %v:[REDACTED]", source, key)
+		return
+	}
+	log.Debug().Msgf("Returning %s value %v:%v", source, key, value)
+}
+
+func isSensitiveConfigKey(key string) bool {
+	normalized := strings.ToLower(key)
+	normalized = strings.NewReplacer("-", "", "_", "", ".", "").Replace(normalized)
+	return strings.HasSuffix(normalized, "apikey")
 }
 
 // returns scalar values as is. deep-copies maps.
@@ -369,11 +382,53 @@ func (cfg *Config) ParseStringFlag(ctx *cli.Context, flag cli.StringFlag) {
 // ParseStringSliceFlag parses a cli.StringSliceFlag from command's context and
 // sets default and CLI values to the application configuration.
 func (cfg *Config) ParseStringSliceFlag(ctx *cli.Context, flag cli.StringSliceFlag) {
-	cfg.SetDefault(flag.Name, flag.Value.Value())
+	var value []string = nil
+	if flag.Value != nil {
+		value = flag.Value.Value()
+	}
+	cfg.SetDefault(flag.Name, value)
 	if ctx.IsSet(flag.Name) {
 		cfg.SetCLI(flag.Name, ctx.StringSlice(flag.Name))
 	} else {
 		cfg.RemoveCLI(flag.Name)
+	}
+}
+
+// ParseBlockchainNetworkFlag parses a cli.StringFlag as a blockchain network
+// from command's context and sets default values for network parameters
+// and CLI values for the network to the application configuration.
+func (cfg *Config) ParseBlockchainNetworkFlag(ctx *cli.Context, flag cli.StringFlag) {
+	cfg.SetDefault(flag.Name, flag.Value)
+	if ctx.IsSet(flag.Name) {
+		network, err := ParseBlockchainNetwork(ctx.String(flag.Name))
+		if err != nil {
+			log.Err(err).Msg("invalid network option used as flag, ignoring")
+			cfg.RemoveCLI(flag.Name)
+			return
+		}
+		cfg.SetCLI(flag.Name, strings.ToLower(string(network)))
+		cfg.SetDefaultsByNetwork(network)
+	} else {
+		cfg.RemoveCLI(flag.Name)
+	}
+}
+
+// SetDefaultsByNetwork sets defaults in config according to the given blockchain network.
+func (cfg *Config) SetDefaultsByNetwork(network BlockchainNetwork) {
+	var flags map[string]any
+	switch network {
+	case Mainnet:
+		flags = metadata.MainnetDefinition.GetDefaultFlagValues()
+	case Testnet:
+		flags = metadata.TestnetDefinition.GetDefaultFlagValues()
+	case Localnet:
+		flags = metadata.LocalnetDefinition.GetDefaultFlagValues()
+	default:
+		log.Error().Str("network", string(network)).Msg("cannot handle this blockchain network option, ignoring")
+		return
+	}
+	for flagName, flagValue := range flags {
+		cfg.SetDefault(flagName, flagValue)
 	}
 }
 
@@ -395,6 +450,11 @@ func GetInt64(flag cli.Int64Flag) int64 {
 // GetString shorthand for getting current configuration value for cli.StringFlag.
 func GetString(flag cli.StringFlag) string {
 	return Current.GetString(flag.Name)
+}
+
+// GetBlockchainNetwork shorthand for getting current configuration value for blockchain network.
+func GetBlockchainNetwork(flag cli.StringFlag) BlockchainNetwork {
+	return BlockchainNetwork(Current.GetString(flag.Name))
 }
 
 // GetStringSlice shorthand for getting current configuration value for cli.StringSliceFlag.

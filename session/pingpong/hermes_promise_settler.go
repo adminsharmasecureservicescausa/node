@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	mrand "math/rand/v2"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/mysteriumnetwork/go-rest/apierror"
 	"github.com/mysteriumnetwork/node/config"
+	"github.com/mysteriumnetwork/node/core/beneficiary"
 	nodevent "github.com/mysteriumnetwork/node/core/node/event"
 	"github.com/mysteriumnetwork/node/core/service/servicestate"
 	"github.com/mysteriumnetwork/node/eventbus"
@@ -42,6 +44,8 @@ import (
 	"github.com/mysteriumnetwork/payments/bindings"
 	"github.com/mysteriumnetwork/payments/client"
 	"github.com/mysteriumnetwork/payments/crypto"
+	"github.com/mysteriumnetwork/payments/observer"
+	"github.com/mysteriumnetwork/payments/units"
 	"github.com/rs/zerolog/log"
 )
 
@@ -66,6 +70,12 @@ type paySettler interface {
 type ks interface {
 	Accounts() []accounts.Account
 	SignHash(a accounts.Account, hash []byte) ([]byte, error)
+}
+
+// currentIdentityProvider yields the single active (unlocked) identity in effect for this
+// runtime. Used to scope background channel resync to the one identity that is actually in use.
+type currentIdentityProvider interface {
+	GetUnlockedIdentity() (identity.Identity, bool)
 }
 
 type registrationStatusProvider interface {
@@ -96,15 +106,19 @@ type receivedPromise struct {
 	hermesID    common.Address
 	promise     crypto.Promise
 	beneficiary common.Address
+	maxFee      *big.Int
 }
 
 // HermesPromiseSettler is responsible for settling the hermes promises.
 type HermesPromiseSettler interface {
 	ForceSettle(chainID int64, providerID identity.Identity, hermesID ...common.Address) error
-	SettleWithBeneficiary(chainID int64, providerID identity.Identity, beneficiary, hermesID common.Address) error
+	ForceSettleAsync(chainID int64, providerID identity.Identity, hermesID ...common.Address) error
+	SettleWithBeneficiary(chainID int64, providerID identity.Identity, beneficiary common.Address, hermeses []common.Address) error
 	SettleIntoStake(chainID int64, providerID identity.Identity, hermesID ...common.Address) error
 	GetHermesFee(chainID int64, hermesID common.Address) (uint16, error)
 	Withdraw(fromChainID int64, toChainID int64, providerID identity.Identity, hermesID, beneficiary common.Address, amount *big.Int) error
+	CheckLatestWithdrawal(chainID int64, providerID identity.Identity, hermesID common.Address) (*big.Int, string, error)
+	RetryWithdrawLatest(chainID int64, amountToWithdraw *big.Int, chid string, beneficiary common.Address, providerID identity.Identity) error
 }
 
 // hermesPromiseSettler is responsible for settling the hermes promises.
@@ -114,6 +128,7 @@ type hermesPromiseSettler struct {
 	lock                       sync.RWMutex
 	registrationStatusProvider registrationStatusProvider
 	ks                         ks
+	currentIdentity            currentIdentityProvider
 	transactor                 transactor
 	channelProvider            hermesChannelProvider
 	settlementHistoryStorage   settlementHistoryStorage
@@ -123,30 +138,65 @@ type hermesPromiseSettler struct {
 	paySettler                 paySettler
 	promiseStorage             promiseStorage
 	publisher                  eventbus.Publisher
-	// TODO: Consider adding chain ID to this as well.
-	currentState map[identity.Identity]settlementState
-	settleQueue  chan receivedPromise
-	stop         chan struct{}
-	once         sync.Once
+	hf                         hermesFees
+	observerApi                observerApi
+	beneficiaryLocalStorage    beneficiary.BeneficiaryStorage
+	reportedBeneficiaries      map[string]common.Address
+	reportedBeneficiariesLock  sync.Mutex
+	currentState               map[identity.Identity]settlementState
+	settleQueue                chan receivedPromise
+	stop                       chan struct{}
+	once                       sync.Once
+}
+
+type hermesFees struct {
+	fees map[string]uint16
+	m    sync.RWMutex
+}
+
+func (h *hermesFees) key(chainID int64, hermesID common.Address) string {
+	return fmt.Sprint(chainID, hermesID.Hex())
+}
+
+func (h *hermesFees) set(chainID int64, hermesID common.Address, fee uint16) {
+	h.m.Lock()
+	defer h.m.Unlock()
+	h.fees[h.key(chainID, hermesID)] = fee
+}
+
+func (h *hermesFees) get(chainID int64, hermesID common.Address) (uint16, bool) {
+	h.m.RLock()
+	defer h.m.RUnlock()
+	got, ok := h.fees[h.key(chainID, hermesID)]
+	return got, ok
 }
 
 // HermesPromiseSettlerConfig configures the hermes promise settler accordingly.
 type HermesPromiseSettlerConfig struct {
-	Threshold                    float64
-	L1ChainID                    int64
-	L2ChainID                    int64
-	SettlementCheckInterval      time.Duration
-	SettlementCheckTimeout       time.Duration
-	ZeroStakeSettlementThreshold float64
+	MaxFeeThreshold         float64
+	MinAutoSettleAmount     float64
+	MaxUnSettledAmount      float64
+	L1ChainID               int64
+	L2ChainID               int64
+	SettlementCheckInterval time.Duration
+	SettlementCheckTimeout  time.Duration
+	BalanceThreshold        float64
+	ChannelResyncInterval   time.Duration
 }
 
 var errFeeNotCovered = errors.New("fee not covered, cannot continue")
 
+// defaultChannelResyncInterval is used when ChannelResyncInterval is unset. It bounds how
+// stale the local channel balance (and thus the UI UnsettledBalance) can get while settlement
+// is unavailable, e.g. when Hermes is rate-limiting the node.
+const defaultChannelResyncInterval = 15 * time.Minute
+
 // NewHermesPromiseSettler creates a new instance of hermes promise settler.
-func NewHermesPromiseSettler(transactor transactor, promiseStorage promiseStorage, paySettler paySettler, addressProvider addressProvider, hermesCallerFactory HermesCallerFactory, hermesURLGetter hermesURLGetter, channelProvider hermesChannelProvider, providerChannelStatusProvider providerChannelStatusProvider, registrationStatusProvider registrationStatusProvider, ks ks, settlementHistoryStorage settlementHistoryStorage, publisher eventbus.Publisher, config HermesPromiseSettlerConfig) *hermesPromiseSettler {
+func NewHermesPromiseSettler(transactor transactor, promiseStorage promiseStorage, paySettler paySettler, addressProvider addressProvider, hermesCallerFactory HermesCallerFactory, hermesURLGetter hermesURLGetter, channelProvider hermesChannelProvider, providerChannelStatusProvider providerChannelStatusProvider, registrationStatusProvider registrationStatusProvider, ks ks, currentIdentity currentIdentityProvider, settlementHistoryStorage settlementHistoryStorage, publisher eventbus.Publisher, observerApi observerApi, beneficiaryLocalStorage beneficiary.BeneficiaryStorage, config HermesPromiseSettlerConfig) *hermesPromiseSettler {
 	return &hermesPromiseSettler{
 		bc:                         providerChannelStatusProvider,
 		ks:                         ks,
+		currentIdentity:            currentIdentity,
 		registrationStatusProvider: registrationStatusProvider,
 		config:                     config,
 		currentState:               make(map[identity.Identity]settlementState),
@@ -158,6 +208,11 @@ func NewHermesPromiseSettler(transactor transactor, promiseStorage promiseStorag
 		promiseStorage:             promiseStorage,
 		paySettler:                 paySettler,
 		publisher:                  publisher,
+		beneficiaryLocalStorage:    beneficiaryLocalStorage,
+		hf: hermesFees{
+			fees: make(map[string]uint16),
+		},
+		observerApi: observerApi,
 		// defaulting to a queue of 5, in case we have a few active identities.
 		settleQueue: make(chan receivedPromise, 5),
 		stop:        make(chan struct{}),
@@ -167,7 +222,18 @@ func NewHermesPromiseSettler(transactor transactor, promiseStorage promiseStorag
 
 // GetHermesFee fetches the hermes fee.
 func (aps *hermesPromiseSettler) GetHermesFee(chainID int64, hermesID common.Address) (uint16, error) {
-	return aps.bc.GetHermesFee(chainID, hermesID)
+	got, ok := aps.hf.get(chainID, hermesID)
+	if !ok {
+		fees, err := aps.bc.GetHermesFee(chainID, hermesID)
+		if err != nil {
+			return 0, err
+		}
+
+		aps.hf.set(chainID, hermesID, fees)
+		return fees, nil
+	}
+
+	return got, nil
 }
 
 // loadInitialState loads the initial state for the given identity. Inteded to be called on service start.
@@ -308,25 +374,26 @@ func (aps *hermesPromiseSettler) handleHermesPromiseReceived(apep event.AppEvent
 
 	log.Info().Msgf("Hermes %q promise state updated for provider %q", apep.HermesID.Hex(), id)
 
-	if s.needsSettling(aps.config.Threshold, aps.config.ZeroStakeSettlementThreshold, channel) {
+	needs, maxFee := aps.needsSettling(s, aps.config.BalanceThreshold, aps.config.MaxFeeThreshold, aps.config.MinAutoSettleAmount, aps.config.MaxUnSettledAmount, channel, apep.Promise.ChainID)
+	if needs {
 		log.Info().Msgf("Starting auto settle for provider %v", id)
-		aps.initiateSettling(channel)
+		aps.initiateSettling(channel, maxFee)
 	}
 }
 
-func (aps *hermesPromiseSettler) initiateSettling(channel HermesChannel) {
+func (aps *hermesPromiseSettler) initiateSettling(channel HermesChannel, maxFee *big.Int) {
 	hexR, err := hex.DecodeString(channel.lastPromise.R)
 	if err != nil {
 		log.Error().Err(fmt.Errorf("could encode R: %w", err))
 		return
 	}
 	channel.lastPromise.Promise.R = hexR
-
 	aps.settleQueue <- receivedPromise{
 		hermesID:    channel.HermesID,
 		provider:    channel.Identity,
 		promise:     channel.lastPromise.Promise,
 		beneficiary: channel.Beneficiary,
+		maxFee:      maxFee,
 	}
 }
 
@@ -343,15 +410,31 @@ func (aps *hermesPromiseSettler) listenForSettlementRequests() {
 			if !found {
 				continue
 			}
+
+			beneficiary, changed, err := aps.validateBeneficiary(p.promise.ChainID, p.provider.ToCommonAddress(), p.beneficiary)
+			if err != nil {
+				log.Error().Err(err).Msg("could not validate beneficiary")
+				continue
+			}
+			settleFunc := func(promise crypto.Promise) (string, error) {
+				return aps.transactor.SettleAndRebalance(p.hermesID.Hex(), p.provider.Address, promise)
+			}
+			if changed {
+				previous := p.beneficiary
+				settleFunc = func(promise crypto.Promise) (string, error) {
+					return aps.settleWithNewBeneficiary(p.provider, p.hermesID, previous, beneficiary, promise)
+				}
+			}
+			channel.Beneficiary = beneficiary
+
 			go aps.settle(
-				func(promise crypto.Promise) (string, error) {
-					return aps.transactor.SettleAndRebalance(p.hermesID.Hex(), p.provider.Address, promise)
-				},
+				settleFunc,
 				p.provider,
 				p.hermesID,
 				p.promise,
-				p.beneficiary,
+				channel.Beneficiary,
 				channel.Channel.Settled,
+				p.maxFee,
 			)
 		}
 	}
@@ -360,8 +443,13 @@ func (aps *hermesPromiseSettler) listenForSettlementRequests() {
 // SettleIntoStake settles the promise but transfers the money to stake increase, not to beneficiary.
 func (aps *hermesPromiseSettler) SettleIntoStake(chainID int64, providerID identity.Identity, hermesIDs ...common.Address) error {
 	for _, hermesID := range hermesIDs {
-		channel, found := aps.channelProvider.Get(chainID, providerID, hermesID)
-		if !found {
+		channel, err := aps.channelProvider.Fetch(chainID, providerID, hermesID)
+		if err != nil {
+			log.Err(err).Fields(map[string]interface{}{
+				"chain_id":  chainID,
+				"provider":  providerID.Address,
+				"hermes_id": hermesID,
+			}).Msg("Failed to fetch a channel")
 			return ErrNothingToSettle
 		}
 
@@ -379,6 +467,7 @@ func (aps *hermesPromiseSettler) SettleIntoStake(chainID int64, providerID ident
 			channel.lastPromise.Promise,
 			channel.Beneficiary,
 			channel.Channel.Settled,
+			nil,
 		)
 		if err != nil {
 			return err
@@ -393,37 +482,86 @@ var ErrNothingToSettle = errors.New("nothing to settle for the given provider")
 
 // ForceSettle forces the settlement for a provider
 func (aps *hermesPromiseSettler) ForceSettle(chainID int64, providerID identity.Identity, hermesIDs ...common.Address) error {
+	return aps.forceSettle(false, chainID, providerID, hermesIDs...)
+}
+
+// ForceSettleAsync forces the settlement for a provider asynchronously
+func (aps *hermesPromiseSettler) ForceSettleAsync(chainID int64, providerID identity.Identity, hermesIDs ...common.Address) error {
+	return aps.forceSettle(true, chainID, providerID, hermesIDs...)
+}
+
+func (aps *hermesPromiseSettler) forceSettle(async bool, chainID int64, providerID identity.Identity, hermesIDs ...common.Address) error {
 	feeNotCoveredCount := 0
 	for _, hermesID := range hermesIDs {
-		channel, found := aps.channelProvider.Get(chainID, providerID, hermesID)
-		if !found {
+		channel, err := aps.channelProvider.Fetch(chainID, providerID, hermesID)
+		if err != nil {
+			log.Err(err).Fields(map[string]interface{}{
+				"chain_id":  chainID,
+				"provider":  providerID.Address,
+				"hermes_id": hermesID,
+			}).Msg("Failed to fetch a channel")
 			return ErrNothingToSettle
+		}
+
+		beneficiary, changed, err := aps.validateBeneficiary(aps.chainID(), common.HexToAddress(providerID.Address), channel.Beneficiary)
+		if err != nil {
+			return fmt.Errorf("beneficiary validation failed: %w", err)
+		}
+		settleFunc := func(promise crypto.Promise) (string, error) {
+			return aps.transactor.SettleAndRebalance(hermesID.Hex(), providerID.Address, promise)
+		}
+		if changed {
+			previous := channel.Beneficiary
+			settleFunc = func(promise crypto.Promise) (string, error) {
+				return aps.settleWithNewBeneficiary(providerID, hermesID, previous, beneficiary, promise)
+			}
+			channel.Beneficiary = beneficiary
 		}
 
 		hexR, err := hex.DecodeString(channel.lastPromise.R)
 		if err != nil {
 			return fmt.Errorf("could not decode R: %w", err)
 		}
-
 		channel.lastPromise.Promise.R = hexR
-		err = aps.settle(
-			func(promise crypto.Promise) (string, error) {
-				return aps.transactor.SettleAndRebalance(hermesID.Hex(), providerID.Address, promise)
-			},
-			providerID,
-			hermesID,
-			channel.lastPromise.Promise,
-			channel.Beneficiary,
-			channel.Channel.Settled,
-		)
-		if err != nil {
-			if errors.Is(err, errFeeNotCovered) {
-				log.Warn().Err(err).Str("hermes_id", hermesID.Hex()).Msg("fee not covered, skipping")
-				feeNotCoveredCount++
-				continue
-			}
 
-			return fmt.Errorf("settlements with hermes %q interrupted with an error: %w", hermesID.Hex(), err)
+		if !async {
+			err = aps.settle(
+				settleFunc,
+				providerID,
+				hermesID,
+				channel.lastPromise.Promise,
+				channel.Beneficiary,
+				channel.Channel.Settled,
+				nil,
+			)
+			if err != nil {
+				if errors.Is(err, errFeeNotCovered) {
+					log.Warn().Err(err).Str("hermes_id", hermesID.Hex()).Msg("fee not covered, skipping")
+					feeNotCoveredCount++
+					continue
+				}
+
+				return fmt.Errorf("settlements with hermes %q interrupted with an error: %w", hermesID.Hex(), err)
+			}
+		} else {
+			go func(hermesAddress common.Address) {
+				err = aps.settle(
+					settleFunc,
+					providerID,
+					hermesAddress,
+					channel.lastPromise.Promise,
+					channel.Beneficiary,
+					channel.Channel.Settled,
+					nil,
+				)
+				if err != nil {
+					if errors.Is(err, errFeeNotCovered) {
+						log.Warn().Err(err).Str("hermes_id", hermesAddress.Hex()).Msg("fee not covered, skipping")
+						return
+					}
+					log.Error().Err(err).Str("hermes_id", hermesAddress.Hex()).Msg("settlements with hermes interrupted with an error")
+				}
+			}(hermesID)
 		}
 	}
 
@@ -434,39 +572,53 @@ func (aps *hermesPromiseSettler) ForceSettle(chainID int64, providerID identity.
 	return nil
 }
 
-// ForceSettle forces the settlement for a provider
-func (aps *hermesPromiseSettler) SettleWithBeneficiary(chainID int64, providerID identity.Identity, beneficiary, hermesID common.Address) error {
-	channel, found := aps.channelProvider.Get(chainID, providerID, hermesID)
-	if !found {
-		return ErrNothingToSettle
-	}
-
-	hexR, err := hex.DecodeString(channel.lastPromise.R)
+// ForceSettleInactiveHermeses forces the settlement for the inactive hermeses
+func (aps *hermesPromiseSettler) ForceSettleInactiveHermeses(chainID int64, providerID identity.Identity) error {
+	active := false
+	approved := true
+	inactiveHermeses, err := aps.observerApi.GetHermeses(&observer.HermesFilter{
+		Active:   &active,
+		Approved: &approved,
+	})
 	if err != nil {
-		return fmt.Errorf("could not decode R: %w", err)
+		return fmt.Errorf("failed to get inactive hermeses: %w", err)
+	}
+	chainInactiveHermesesResponses, ok := inactiveHermeses[chainID]
+	if !ok {
+		log.Info().Msgf("no inactive hermeses found for chain: %d", chainID)
+		return nil
 	}
 
-	channel.lastPromise.Promise.R = hexR
-	return aps.settle(
-		func(promise crypto.Promise) (string, error) {
-			return aps.transactor.SettleWithBeneficiary(providerID.Address, beneficiary.Hex(), hermesID.Hex(), promise)
-		},
-		providerID,
-		hermesID,
-		channel.lastPromise.Promise,
-		beneficiary,
-		channel.Channel.Settled,
-	)
+	chainInactiveHermeses := make([]common.Address, len(chainInactiveHermesesResponses))
+	for i, h := range chainInactiveHermesesResponses {
+		chainInactiveHermeses[i] = h.HermesAddress
+	}
+
+	return aps.ForceSettle(chainID, providerID, chainInactiveHermeses...)
+}
+
+// SettleWithBeneficiary settles the promise with beneficiary.
+func (aps *hermesPromiseSettler) SettleWithBeneficiary(chainID int64, providerID identity.Identity, beneficiary common.Address, hermeses []common.Address) error {
+	err := aps.beneficiaryLocalStorage.Save(providerID.Address, beneficiary.Hex())
+	if err != nil {
+		return fmt.Errorf("could not save beneficiary before settling with beneficiary: %w", err)
+	}
+
+	return aps.forceSettle(false, chainID, providerID, hermeses...)
 }
 
 // ErrSettleTimeout indicates that the settlement has timed out
 var ErrSettleTimeout = errors.New("settle timeout")
 
-func (aps *hermesPromiseSettler) updatePromiseWithLatestFee(hermesID common.Address, promise crypto.Promise) (crypto.Promise, error) {
+func (aps *hermesPromiseSettler) updatePromiseWithLatestFee(hermesID common.Address, promise crypto.Promise, maxFee *big.Int) (crypto.Promise, error) {
 	log.Debug().Msgf("Updating promise with latest fee. HermesID %v", hermesID.Hex())
 	fees, err := aps.transactor.FetchSettleFees(promise.ChainID)
 	if err != nil {
 		return crypto.Promise{}, fmt.Errorf("could not fetch settle fees: %w", err)
+	}
+
+	if maxFee != nil && fees.Fee.Cmp(maxFee) == 1 {
+		return crypto.Promise{}, fmt.Errorf("current fee is more than the max")
 	}
 
 	hermesCaller, err := aps.getHermesCaller(promise.ChainID, hermesID)
@@ -516,7 +668,7 @@ func (aps *hermesPromiseSettler) Withdraw(
 	if err != nil {
 		return err
 	}
-	channel, err := aps.addressProvider.GetActiveChannelImplementation(fromChainID)
+	channel, err := aps.addressProvider.GetChannelImplementationForHermes(fromChainID, hermesID)
 	if err != nil {
 		return err
 	}
@@ -538,10 +690,10 @@ func (aps *hermesPromiseSettler) Withdraw(
 	}
 
 	if amountToWithdraw == nil {
-		amountToWithdraw = new(big.Int).Sub(data.Balance, new(big.Int).Sub(data.LatestPromise.Amount, data.Settled))
+		amountToWithdraw = data.Balance
 
 		// TODO: Pull this from hermes contract in the future.
-		maxWithdraw := crypto.FloatToBigMyst(99)
+		maxWithdraw := units.FloatEthToBigIntWei(500)
 		if amountToWithdraw.Cmp(maxWithdraw) > 0 {
 			amountToWithdraw = maxWithdraw
 		}
@@ -575,6 +727,7 @@ func (aps *hermesPromiseSettler) Withdraw(
 	ch := aps.paySettler.PayAndSettle(msg.Promise.R, *msg, providerID, "")
 	err = <-ch
 	if err != nil {
+		log.Debug().Msgf("ERROR HERMES. provider:%s, hermes:%s, channel: %s", providerID, hermesID, channel)
 		return fmt.Errorf("could not call hermes pay and settle:%w", err)
 	}
 
@@ -596,6 +749,51 @@ func (aps *hermesPromiseSettler) Withdraw(
 	latestPromise.Promise.R = decodedR
 
 	return aps.payAndSettleTransactor(toChainID, amountToWithdraw, beneficiary, providerID, chid, latestPromise, fromChainID)
+}
+
+func (aps *hermesPromiseSettler) CheckLatestWithdrawal(
+	chainID int64,
+	providerID identity.Identity,
+	hermesID common.Address,
+) (*big.Int, string, error) {
+	chid, err := crypto.GenerateProviderChannelIDForPayAndSettle(providerID.Address, hermesID.Hex())
+	if err != nil {
+		return nil, "", fmt.Errorf("could not get channel id for pay and settle: %w", err)
+	}
+
+	latestPromise, err := aps.promiseStorage.Get(chainID, chid)
+	if err != nil {
+		return nil, chid, err
+	}
+
+	withdrawalChannel, err := aps.bc.GetProvidersWithdrawalChannel(chainID, hermesID, providerID.ToCommonAddress(), true)
+	if err != nil {
+		return nil, chid, err
+	}
+
+	return new(big.Int).Sub(latestPromise.Promise.Amount, withdrawalChannel.Settled), chid, nil
+}
+
+func (aps *hermesPromiseSettler) RetryWithdrawLatest(
+	chainID int64,
+	amountToWithdraw *big.Int,
+	chid string,
+	beneficiary common.Address,
+	providerID identity.Identity,
+) error {
+	latestPromise, err := aps.promiseStorage.Get(chainID, chid)
+	if err != nil {
+		return err
+	}
+
+	decodedR, err := hex.DecodeString(latestPromise.R)
+	if err != nil {
+		return fmt.Errorf("could not decode R %w", err)
+	}
+	latestPromise.Promise.R = decodedR
+
+	return aps.payAndSettleTransactor(chainID, amountToWithdraw, beneficiary, providerID, chid, latestPromise, chainID)
+
 }
 
 func (aps *hermesPromiseSettler) payAndSettleTransactor(toChainID int64, amountToWithdraw *big.Int, beneficiary common.Address, providerID identity.Identity, chid string, promiseFromStorage HermesPromise, fromChain int64) error {
@@ -648,20 +846,6 @@ func (aps *hermesPromiseSettler) payAndSettleTransactor(toChainID int64, amountT
 	return nil
 }
 
-func (aps *hermesPromiseSettler) calculateAmountToWithdrawFromPreviousPromise(providerID identity.Identity, promiseFromStorage HermesPromise) (*big.Int, error) {
-	ch, err := aps.bc.GetProvidersWithdrawalChannel(promiseFromStorage.Promise.ChainID, promiseFromStorage.HermesID, providerID.ToCommonAddress(), true)
-	if err != nil {
-		return nil, err
-	}
-	if ch.Settled == nil {
-		ch.Settled = big.NewInt(0)
-	}
-
-	diff := big.NewInt(0).Sub(promiseFromStorage.Promise.Amount, ch.Settled)
-	diff = diff.Abs(diff)
-	return diff, nil
-}
-
 func (aps *hermesPromiseSettler) validateWithdrawalAmount(amount *big.Int, toChain int64) error {
 	fees, err := aps.transactor.FetchSettleFees(toChain)
 	if err != nil {
@@ -712,7 +896,7 @@ func (aps *hermesPromiseSettler) settlePayAndSettleWithRetry(
 	withdrawalAmount *big.Int,
 	promiseFromStorage HermesPromise,
 ) (string, error) {
-	promise, err := aps.updatePromiseWithLatestFee(promiseFromStorage.HermesID, promiseFromStorage.Promise)
+	promise, err := aps.updatePromiseWithLatestFee(promiseFromStorage.HermesID, promiseFromStorage.Promise, nil)
 	if err != nil {
 		log.Error().Err(err).Msg("Could not update promise fee")
 		return "", err
@@ -767,9 +951,15 @@ func (aps *hermesPromiseSettler) settlePayAndSettleWithRetry(
 }
 
 func (aps *hermesPromiseSettler) issueSelfPromise(fromChain, toChain int64, amount, previousPromiseAmount *big.Int, providerID identity.Identity, consumerChannelAddress, hermesAddress common.Address) (*crypto.ExchangeMessage, error) {
-	r := aps.generateR()
+	r, err := crypto.GenerateR()
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate R: %w", err)
+	}
 	agreementID := aps.generateAgreementID()
-	invoice := crypto.CreateInvoice(agreementID, amount, big.NewInt(0), r, toChain)
+	invoice, err := crypto.CreateInvoice(agreementID, amount, big.NewInt(0), r, toChain)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create invoice: %w", err)
+	}
 	invoice.Provider = providerID.ToCommonAddress().Hex()
 
 	promise, err := crypto.CreatePromise(consumerChannelAddress.Hex(), fromChain, big.NewInt(0).Add(amount, previousPromiseAmount), big.NewInt(0), invoice.Hashlock, aps.ks, providerID.ToCommonAddress())
@@ -787,15 +977,6 @@ func (aps *hermesPromiseSettler) issueSelfPromise(fromChain, toChain int64, amou
 	return msg, nil
 }
 
-func (aps *hermesPromiseSettler) generateR() []byte {
-	r := make([]byte, 32)
-	_, err := rand.Read(r)
-	if err != nil {
-		panic(err)
-	}
-	return r
-}
-
 func (aps *hermesPromiseSettler) generateAgreementID() *big.Int {
 	agreementID := make([]byte, 32)
 	_, err := rand.Read(agreementID)
@@ -811,7 +992,7 @@ func (aps *hermesPromiseSettler) getHermesData(chainID int64, hermesID, id commo
 		return nil, err
 	}
 
-	data, err := caller.GetConsumerData(chainID, id.Hex())
+	data, err := caller.GetConsumerData(chainID, id.Hex(), time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -852,6 +1033,7 @@ func (aps *hermesPromiseSettler) settle(
 	promise crypto.Promise,
 	beneficiary common.Address,
 	settled *big.Int,
+	maxFee *big.Int,
 ) error {
 	if aps.isSettling(provider, hermesID) {
 		return errors.New("provider already has settlement in progress")
@@ -861,7 +1043,7 @@ func (aps *hermesPromiseSettler) settle(
 
 	log.Info().Msgf("Marked provider %v as requesting settlement", provider)
 
-	updatedPromise, err := aps.updatePromiseWithLatestFee(hermesID, promise)
+	updatedPromise, err := aps.updatePromiseWithLatestFee(hermesID, promise, maxFee)
 	if err != nil {
 		log.Error().Err(err).Msg("Could not update promise fee")
 		return err
@@ -872,6 +1054,10 @@ func (aps *hermesPromiseSettler) settle(
 	}
 
 	amountToSettle := new(big.Int).Sub(updatedPromise.Amount, settled)
+	if amountToSettle.Cmp(big.NewInt(0)) <= 0 {
+		log.Warn().Msgf("Tried to settle for %s MYST", amountToSettle.String())
+		return nil
+	}
 
 	fee, err := aps.bc.CalculateHermesFee(promise.ChainID, hermesID, amountToSettle)
 	if err != nil {
@@ -1042,11 +1228,9 @@ func (aps *hermesPromiseSettler) generateSettlementErrorMsg(chainID int64, hash 
 
 func (aps *hermesPromiseSettler) toBytes32(hexValue string) [32]byte {
 	var arr [32]byte
-	copy(arr[:], crypto.HexToBytes(hexValue)[:32])
+	copy(arr[:], common.Hex2Bytes(strings.TrimPrefix(hexValue, "0x"))[:32])
 	return arr
 }
-
-var errNoSettlementFound = errors.New("no settlement found")
 
 func (aps *hermesPromiseSettler) findSettlementInBCLogs(chainID int64, hermesID common.Address, providerAddress, r [32]byte) ([]bindings.HermesImplementationPromiseSettled, error) {
 	latest, err := aps.bc.HeaderByNumber(chainID, nil)
@@ -1130,6 +1314,7 @@ func (aps *hermesPromiseSettler) setSettling(id identity.Identity, hermesID comm
 
 func (aps *hermesPromiseSettler) handleNodeStart() {
 	go aps.listenForSettlementRequests()
+	go aps.runChannelResync()
 
 	for _, v := range aps.ks.Accounts() {
 		addr := identity.FromAddress(v.Address.Hex())
@@ -1138,7 +1323,90 @@ func (aps *hermesPromiseSettler) handleNodeStart() {
 			if err != nil {
 				log.Error().Err(err).Msgf("could not load initial state for %v", addr)
 			}
+			err = aps.ForceSettleInactiveHermeses(aps.chainID(), addr)
+			if err != nil {
+				log.Error().Err(err).Msgf("could not settle inactive hermeses %v", addr)
+			}
 		}(addr)
+	}
+}
+
+// runChannelResync periodically refreshes the local channel state for the active identity,
+// decoupled from the settlement flow. This keeps Channel.Settled (and therefore the UI
+// UnsettledBalance) in sync with on-chain payouts even when the node cannot settle, e.g. while
+// Hermes is rate-limiting settlement requests.
+//
+// The interval is floored at defaultChannelResyncInterval and jittered to avoid a fleet-wide
+// stampede: a random initial phase offset spreads nodes that started in sync (deploy/restart),
+// and each subsequent tick adds jitter so they do not re-converge.
+func (aps *hermesPromiseSettler) runChannelResync() {
+	interval := clampResyncInterval(aps.config.ChannelResyncInterval)
+
+	// Random initial phase offset in [0, interval) so a synchronized fleet does not all fire at once.
+	timer := time.NewTimer(time.Duration(mrand.Int64N(int64(interval))))
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-aps.stop:
+			return
+		case <-timer.C:
+			aps.resyncActiveChannel(aps.chainID())
+			// Jittered next tick, always >= interval (>= 15m floor).
+			timer.Reset(interval + time.Duration(mrand.Int64N(int64(interval/2))))
+		}
+	}
+}
+
+// clampResyncInterval enforces the hard floor: the channel resync interval can never be less
+// than defaultChannelResyncInterval, regardless of configuration. This protects shared infra
+// (Hermes / blockchain RPC) from being hammered by a large fleet of nodes.
+func clampResyncInterval(d time.Duration) time.Duration {
+	if d < defaultChannelResyncInterval {
+		return defaultChannelResyncInterval
+	}
+	return d
+}
+
+// resyncActiveChannel fetches the latest channel state from the blockchain for the single
+// active (unlocked) identity against the active hermes(es). Multi-identity is legacy; exactly
+// one identity is in effect per runtime. It is intentionally independent of the settlement flow
+// so balance state stays correct even when settlement is failing.
+func (aps *hermesPromiseSettler) resyncActiveChannel(chainID int64) {
+	id, ok := aps.currentIdentity.GetUnlockedIdentity()
+	if !ok {
+		return
+	}
+
+	aps.lock.RLock()
+	registered := aps.currentState[id].registered
+	aps.lock.RUnlock()
+	if !registered {
+		return
+	}
+
+	active := true
+	approved := true
+	hermeses, err := aps.observerApi.GetHermeses(&observer.HermesFilter{
+		Active:   &active,
+		Approved: &approved,
+	})
+	if err != nil {
+		log.Error().Err(err).Msg("could not get active hermeses for channel resync")
+		return
+	}
+
+	chainHermeses, ok := hermeses[chainID]
+	if !ok || len(chainHermeses) == 0 {
+		log.Debug().Msgf("no active hermeses found for chain %d, skipping channel resync", chainID)
+		return
+	}
+
+	for _, h := range chainHermeses {
+		log.Info().Msgf("Attempting channel Fetch (periodic resync) for provider %v, hermesID %v, chainID %d", id, h.HermesAddress.Hex(), chainID)
+		if _, err := aps.channelProvider.Fetch(chainID, id, h.HermesAddress); err != nil && !errors.Is(err, ErrNotFound) {
+			log.Error().Err(err).Msgf("could not resync channel for provider %v, hermes %v", id, h.HermesAddress.Hex())
+		}
 	}
 }
 
@@ -1163,33 +1431,124 @@ type settlementState struct {
 	settleInProgress map[common.Address]struct{}
 }
 
-func (ss settlementState) needsSettling(threshold float64, zeroStakeThreshold float64, channel HermesChannel) bool {
+func (aps *hermesPromiseSettler) needsSettling(
+	ss settlementState,
+	balanceThreshold float64,
+	feeThreshold float64,
+	minSettleAmount, maxUnSettledAmount float64,
+	channel HermesChannel,
+	chainID int64,
+) (bool, *big.Int) {
 	if !ss.registered {
-		return false
+		return false, nil
 	}
 
 	if _, ok := ss.settleInProgress[channel.HermesID]; ok {
-		return false
+		return false, nil
 	}
 
 	if channel.Channel.Stake.Cmp(big.NewInt(0)) == 0 {
-		// if starting with zero stake, only settle predefined myst in config.
-		return channel.UnsettledBalance().Cmp(crypto.FloatToBigMyst(zeroStakeThreshold)) == 1
+		// no stake mode
+		unsettledAmount := channel.UnsettledBalance()
+		if unsettledAmount.Cmp(units.FloatEthToBigIntWei(maxUnSettledAmount)) > 0 {
+			log.Info().
+				Float64("balanceThreshold", balanceThreshold).
+				Float64("feeThreshold", feeThreshold).
+				Float64("minSettleAmount", minSettleAmount).
+				Float64("maxUnSettledAmount", maxUnSettledAmount).
+				Str("channel.ChannelID", channel.ChannelID).
+				Str("channel.Identity", channel.Identity.ToCommonAddress().String()).
+				Str("channel.HermesID", channel.HermesID.String()).
+				Any("channel.Channel.Settled", channel.Channel.Settled).
+				Any("channel.Channel.Stake", channel.Channel.Stake).
+				Any("channel.Channel.LastUsedNonce", channel.Channel.LastUsedNonce).
+				Any("channel.Beneficiary", channel.Beneficiary.String()).
+				Int64("chainID", chainID).
+				Bool("needsSettling", true).
+				Msg("needsSettling - decision reached")
+			return true, nil
+		}
+		if unsettledAmount.Cmp(units.FloatEthToBigIntWei(minSettleAmount)) >= 0 {
+			settleFees, err := aps.transactor.FetchSettleFees(chainID)
+			if err != nil {
+				log.Err(err).Msgf("will not use settlement fees to check if settling is needed")
+				return false, nil
+			}
+			//set max fee to 10% more than current
+			maxFee, _ := new(big.Float).Mul(new(big.Float).SetInt(settleFees.Fee), big.NewFloat(1.1)).Int(nil)
+			unsettledBalance := new(big.Float).SetInt(channel.UnsettledBalance())
+			calculatedFeesThreshold := new(big.Float).Mul(big.NewFloat(feeThreshold), unsettledBalance)
+			calculatedFeesThresholdInt, _ := calculatedFeesThreshold.Int(nil)
+
+			needsSettling := settleFees.Fee.Cmp(calculatedFeesThresholdInt) < 0
+			log.Info().
+				Str("maxFee", maxFee.String()).
+				Str("unsettledBalance", unsettledBalance.String()).
+				Str("calculatedFeesThreshold", calculatedFeesThreshold.String()).
+				Float64("balanceThreshold", balanceThreshold).
+				Float64("feeThreshold", feeThreshold).
+				Float64("minSettleAmount", minSettleAmount).
+				Float64("maxUnSettledAmount", maxUnSettledAmount).
+				Str("channel.ChannelID", channel.ChannelID).
+				Str("channel.Identity", channel.Identity.ToCommonAddress().String()).
+				Str("channel.HermesID", channel.HermesID.String()).
+				Any("channel.Channel.Settled", channel.Channel.Settled).
+				Any("channel.Channel.Stake", channel.Channel.Stake).
+				Any("channel.Channel.LastUsedNonce", channel.Channel.LastUsedNonce).
+				Any("channel.Beneficiary", channel.Beneficiary.String()).
+				Int64("chainID", chainID).
+				Bool("needsSettling", needsSettling).
+				Msg("needsSettling - decision reached")
+			return needsSettling, maxFee
+		}
+		return false, nil
 	}
 
 	floated := new(big.Float).SetInt(channel.availableBalance())
-	calculatedThreshold := new(big.Float).Mul(big.NewFloat(threshold), floated)
+	calculatedThreshold := new(big.Float).Mul(big.NewFloat(balanceThreshold), floated)
 	possibleEarnings := channel.UnsettledBalance()
 	i, _ := calculatedThreshold.Int(nil)
 	if possibleEarnings.Cmp(i) == -1 {
-		return false
+		return false, nil
 	}
 
 	if channel.balance().Cmp(i) <= 0 {
-		return true
+		log.Info().
+			Float64("balanceThreshold", balanceThreshold).
+			Float64("feeThreshold", feeThreshold).
+			Float64("minSettleAmount", minSettleAmount).
+			Float64("maxUnSettledAmount", maxUnSettledAmount).
+			Str("channel.ChannelID", channel.ChannelID).
+			Str("channel.Identity", channel.Identity.ToCommonAddress().String()).
+			Str("channel.HermesID", channel.HermesID.String()).
+			Any("channel.Channel.Settled", channel.Channel.Settled).
+			Any("channel.Channel.Stake", channel.Channel.Stake).
+			Any("channel.Channel.LastUsedNonce", channel.Channel.LastUsedNonce).
+			Any("channel.Beneficiary", channel.Beneficiary.String()).
+			Int64("chainID", chainID).
+			Bool("needsSettling", true).
+			Msg("needsSettling - decision reached")
+		return true, nil
 	}
 
-	return false
+	return false, nil
+}
+
+func (aps *hermesPromiseSettler) isBenenficiarySetToChannel(chainID int64, identity, beneficiary common.Address) (bool, error) {
+	hermeses, err := aps.addressProvider.GetKnownHermeses(chainID)
+	if err != nil {
+		return false, fmt.Errorf("failed to get list of known hermeses: %w", err)
+	}
+	for _, h := range hermeses {
+		channelAddr, err := aps.addressProvider.GetHermesChannelAddress(chainID, identity, h)
+		if err != nil {
+			return false, fmt.Errorf("failed to generate channel address: %w", err)
+		}
+		if channelAddr == beneficiary {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func formTXUrl(txHash string, chainID int64) (string, error) {
@@ -1208,9 +1567,69 @@ func formTXUrl(txHash string, chainID int64) (string, error) {
 		return fmt.Sprintf("https://goerli.etherscan.io/tx/%v", txHash), nil
 	case 80001:
 		return fmt.Sprintf("https://mumbai.polygonscan.com/tx/%v", txHash), nil
+	case 80002:
+		return fmt.Sprintf("https://amoy.polygonscan.com/tx/%v", txHash), nil
 	case 137:
 		return fmt.Sprintf("https://polygonscan.com/tx/%v", txHash), nil
 	default:
 		return "", fmt.Errorf("unsupported chainID(%v) for tx url", chainID)
 	}
+}
+
+// settleWithNewBeneficiary settles the promise through the transactor endpoint that also changes
+// the provider's beneficiary on-chain, and reports the change once the transactor accepts it.
+func (aps *hermesPromiseSettler) settleWithNewBeneficiary(provider identity.Identity, hermesID, previous, newBeneficiary common.Address, promise crypto.Promise) (string, error) {
+	id, err := aps.transactor.SettleWithBeneficiary(provider.Address, newBeneficiary.Hex(), hermesID.Hex(), promise)
+	if err != nil {
+		return id, err
+	}
+
+	aps.reportBeneficiaryChange(provider, previous, newBeneficiary)
+	return id, nil
+}
+
+// reportBeneficiaryChange publishes a submitted beneficiary change, once per change: settling
+// with other hermeses or retrying a failed settlement submits the same change again.
+func (aps *hermesPromiseSettler) reportBeneficiaryChange(provider identity.Identity, previous, newBeneficiary common.Address) {
+	aps.reportedBeneficiariesLock.Lock()
+	defer aps.reportedBeneficiariesLock.Unlock()
+
+	if aps.reportedBeneficiaries == nil {
+		aps.reportedBeneficiaries = make(map[string]common.Address)
+	}
+	if reported, ok := aps.reportedBeneficiaries[provider.Address]; ok && reported == newBeneficiary {
+		return
+	}
+	aps.reportedBeneficiaries[provider.Address] = newBeneficiary
+
+	aps.publisher.Publish(beneficiary.AppTopicBeneficiaryChanged, beneficiary.AppEventBeneficiaryChanged{
+		Identity:    provider.Address,
+		Stage:       beneficiary.ChangeStageSubmitted,
+		Previous:    strings.ToLower(previous.Hex()),
+		Beneficiary: strings.ToLower(newBeneficiary.Hex()),
+	})
+}
+
+func (aps *hermesPromiseSettler) validateBeneficiary(chainID int64, identity, currentBeneficiary common.Address) (common.Address, bool, error) {
+	localBeneficiaryAddress, err := aps.beneficiaryLocalStorage.Address(identity.Hex())
+	if err != nil {
+		if !errors.Is(err, beneficiary.ErrNotFound) {
+			return common.Address{}, false, fmt.Errorf("could not get local beneficiary address: %w", err)
+		}
+		localBeneficiaryAddress = ""
+	}
+	beneficiary := currentBeneficiary
+	changed := false
+	if localBeneficiaryAddress != "" && !strings.EqualFold(localBeneficiaryAddress, currentBeneficiary.Hex()) {
+		beneficiary = common.HexToAddress(localBeneficiaryAddress)
+		changed = true
+	}
+	beneficiaryEqualToAddress, err := aps.isBenenficiarySetToChannel(aps.chainID(), identity, beneficiary)
+	if err != nil {
+		return common.Address{}, false, fmt.Errorf("could not verify beneficiary and channel equality: %w", err)
+	}
+	if beneficiaryEqualToAddress {
+		return common.Address{}, false, fmt.Errorf("payment channel for identity %s is set as beneficiary, skip settling", identity.Hex())
+	}
+	return beneficiary, changed, nil
 }

@@ -45,6 +45,12 @@ var ErrWrongProvider = errors.New("wrong provider supplied")
 // ErrProviderOvercharge represents an issue where the provider is trying to overcharge us.
 var ErrProviderOvercharge = errors.New("provider is overcharging")
 
+// ErrInvalidInvoiceAmount represents an issue where an amount in the invoice is not valid.
+var ErrInvalidInvoiceAmount = errors.New("invalid amount in invoice")
+
+// errOutdatedInvoice represents an invoice that arrived after a newer one was paid.
+var errOutdatedInvoice = errors.New("outdated invoice")
+
 // consumerInvoiceBasicTolerance provider traffic amount compensation due to:
 //   - different MTU sizes
 //   - measurement timing inaccuracies
@@ -60,6 +66,7 @@ type PeerExchangeMessageSender interface {
 type consumerTotalsStorage interface {
 	Store(chainID int64, id identity.Identity, hermesID common.Address, amount *big.Int) error
 	Get(chainID int64, id identity.Identity, hermesID common.Address) (*big.Int, error)
+	CompareAndSwap(chainID int64, id identity.Identity, hermesID common.Address, old, amount *big.Int) (bool, error)
 }
 
 type timeTracker interface {
@@ -78,7 +85,9 @@ type InvoicePayer struct {
 	channelAddress identity.Identity
 
 	lastInvoice crypto.Invoice
-	deps        InvoicePayerDeps
+	// sessionPromised is the amount that was promised in this session.
+	sessionPromised *big.Int
+	deps            InvoicePayerDeps
 
 	dataTransferred     DataTransferred
 	dataTransferredLock sync.Mutex
@@ -93,12 +102,14 @@ type hashSigner interface {
 // InvoicePayerDeps contains all the dependencies for the exchange message tracker.
 type InvoicePayerDeps struct {
 	InvoiceChan               chan crypto.Invoice
+	ReceiverStop              chan struct{}
 	PeerExchangeMessageSender PeerExchangeMessageSender
 	ConsumerTotalsStorage     consumerTotalsStorage
 	TimeTracker               timeTracker
 	Ks                        hashSigner
 	Identity, Peer            identity.Identity
 	AgreedPrice               market.Price
+	SenderUUID                string
 	SessionID                 string
 	AddressProvider           addressProvider
 	EventBus                  eventbus.EventBus
@@ -117,6 +128,7 @@ func NewInvoicePayer(ipd InvoicePayerDeps) *InvoicePayer {
 			AgreementTotal: new(big.Int),
 			TransactorFee:  new(big.Int),
 		},
+		sessionPromised: new(big.Int),
 	}
 }
 
@@ -139,7 +151,8 @@ func (ip *InvoicePayer) Start() error {
 		return err
 	}
 
-	err = ip.deps.EventBus.SubscribeWithUID(connectionstate.AppTopicConnectionStatistics, uid.String(), ip.consumeDataTransferredEvent)
+	statsTopic := ip.statisticsTopic()
+	err = ip.deps.EventBus.SubscribeWithUID(statsTopic, uid.String(), ip.consumeDataTransferredEvent)
 	if err != nil {
 		return errors.Wrap(err, "could not subscribe to data transfer events")
 	}
@@ -147,45 +160,45 @@ func (ip *InvoicePayer) Start() error {
 	for {
 		select {
 		case <-ip.stop:
-			_ = ip.deps.EventBus.UnsubscribeWithUID(connectionstate.AppTopicConnectionStatistics, uid.String(), ip.consumeDataTransferredEvent)
+			_ = ip.deps.EventBus.UnsubscribeWithUID(statsTopic, uid.String(), ip.consumeDataTransferredEvent)
 
 			return nil
 		case invoice := <-ip.deps.InvoiceChan:
 			log.Debug().Msgf("Invoice received: %v", invoice)
 			err := ip.isInvoiceOK(invoice)
+			if errors.Is(err, errOutdatedInvoice) {
+				// The provider sends the next invoice after a timeout, so a late one can arrive after it.
+				// The provider does not wait for the late one to be paid.
+				log.Info().Msgf("Skipping an outdated invoice: total %v, last paid total %v", invoice.AgreementTotal, ip.lastInvoice.AgreementTotal)
+				continue
+			}
 			if err != nil {
 				return errors.Wrap(err, "invoice not valid")
 			}
 
+			due := ip.amountDue(invoice)
 			err = ip.issueExchangeMessage(invoice)
 			if err != nil {
 				return err
 			}
 
+			ip.sessionPromised = new(big.Int).Add(ip.sessionPromised, due)
 			ip.lastInvoice = invoice
 		}
 	}
 }
 
-func (ip *InvoicePayer) incrementGrandTotalPromised(amount big.Int) error {
-	res, err := ip.deps.ConsumerTotalsStorage.Get(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress)
-	if err != nil {
-		if err == ErrNotFound {
-			log.Debug().Msg("No previous invoice grand total, assuming zero")
-			res = big.NewInt(0)
-		} else {
-			return errors.Wrap(err, "could not get previous grand total")
-		}
-	}
-	if res == nil {
-		res = big.NewInt(0)
-	}
-	return ip.deps.ConsumerTotalsStorage.Store(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress, new(big.Int).Add(res, &amount))
-}
-
 func (ip *InvoicePayer) isInvoiceOK(invoice crypto.Invoice) error {
 	if !strings.EqualFold(invoice.Provider, ip.deps.Peer.Address) {
 		return ErrWrongProvider
+	}
+
+	if err := validateInvoiceAmounts(invoice); err != nil {
+		return err
+	}
+
+	if ip.isSameAgreement(invoice) && invoice.AgreementTotal.Cmp(ip.lastInvoice.AgreementTotal) < 0 {
+		return errOutdatedInvoice
 	}
 
 	transferred := ip.getDataTransferred()
@@ -198,12 +211,43 @@ func (ip *InvoicePayer) isInvoiceOK(invoice crypto.Invoice) error {
 
 	log.Debug().Msgf("Estimated tolerance %.4v, upper bound %v", estimatedTolerance, upperBound)
 
-	if invoice.AgreementTotal.Cmp(upperBound) == 1 {
+	sessionTotal := new(big.Int).Add(ip.sessionPromised, ip.amountDue(invoice))
+	if sessionTotal.Cmp(upperBound) == 1 {
 		log.Warn().Msg("Provider trying to overcharge")
 		return ErrProviderOvercharge
 	}
 
 	return nil
+}
+
+// validateInvoiceAmounts checks that the agreement ID and the amounts are set and fit into a uint256.
+// The transactor fee has to be zero, because sessions have none.
+func validateInvoiceAmounts(invoice crypto.Invoice) error {
+	for _, amount := range []*big.Int{invoice.AgreementID, invoice.AgreementTotal, invoice.TransactorFee} {
+		if amount == nil || amount.Sign() < 0 || amount.BitLen() > 256 {
+			return ErrInvalidInvoiceAmount
+		}
+	}
+
+	if invoice.TransactorFee.Sign() != 0 {
+		return ErrInvalidInvoiceAmount
+	}
+
+	return nil
+}
+
+func (ip *InvoicePayer) isSameAgreement(invoice crypto.Invoice) bool {
+	return ip.lastInvoice.AgreementID.Cmp(invoice.AgreementID) == 0
+}
+
+// amountDue returns the part of the invoice that was not promised yet.
+func (ip *InvoicePayer) amountDue(invoice crypto.Invoice) *big.Int {
+	if !ip.isSameAgreement(invoice) {
+		// This is a new agreement, so its whole total is due.
+		return new(big.Int).Set(invoice.AgreementTotal)
+	}
+
+	return safeSub(invoice.AgreementTotal, ip.lastInvoice.AgreementTotal)
 }
 
 func estimateInvoiceTolerance(elapsed time.Duration, transferred DataTransferred) float64 {
@@ -233,41 +277,58 @@ func estimateInvoiceTolerance(elapsed time.Duration, transferred DataTransferred
 	return durationComponent + avgSpeedComponent + consumerInvoiceBasicTolerance
 }
 
-func (ip *InvoicePayer) calculateAmountToPromise(invoice crypto.Invoice) (toPromise *big.Int, diff *big.Int, err error) {
-	diff = safeSub(invoice.AgreementTotal, ip.lastInvoice.AgreementTotal)
-	totalPromised, err := ip.deps.ConsumerTotalsStorage.Get(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress)
+func (ip *InvoicePayer) calculateAmountToPromise(invoice crypto.Invoice) (toPromise *big.Int, totalPromised *big.Int, err error) {
+	diff := ip.amountDue(invoice)
+	totalPromised, err = ip.deps.ConsumerTotalsStorage.Get(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress)
 	if err != nil {
-		if err != ErrNotFound {
-			return new(big.Int), new(big.Int), fmt.Errorf("could not get previous grand total: %w", err)
-		}
-		log.Debug().Msg("No previous promised total, assuming 0")
-		totalPromised = new(big.Int)
-	}
-
-	// This is a new agreement, we need to take in the agreement total and just add it to total promised
-	if ip.lastInvoice.AgreementID.Cmp(invoice.AgreementID) != 0 {
-		diff = invoice.AgreementTotal
+		// A missing total is not zero. It has not been loaded from Hermes, which rejects lower promises.
+		return new(big.Int), new(big.Int), fmt.Errorf("could not get previous grand total: %w", err)
 	}
 
 	log.Debug().Msgf("Loaded previous state: already promised: %v", totalPromised)
 	log.Debug().Msgf("Incrementing promised amount by %v", diff)
 	amountToPromise := new(big.Int).Add(totalPromised, diff)
-	return amountToPromise, diff, nil
+	return amountToPromise, totalPromised, nil
 }
 
 func (ip *InvoicePayer) chainID() int64 {
 	return ip.deps.ChainID
 }
 
-func (ip *InvoicePayer) issueExchangeMessage(invoice crypto.Invoice) error {
-	amountToPromise, diff, err := ip.calculateAmountToPromise(invoice)
-	if err != nil {
-		return errors.Wrap(err, "could not calculate amount to promise")
-	}
+// promise signs a promise for the invoice and raises the grand total to its amount.
+func (ip *InvoicePayer) promise(invoice crypto.Invoice) (*crypto.ExchangeMessage, error) {
+	for {
+		amountToPromise, totalPromised, err := ip.calculateAmountToPromise(invoice)
+		if err != nil {
+			return nil, errors.Wrap(err, "could not calculate amount to promise")
+		}
 
-	msg, err := crypto.CreateExchangeMessage(ip.chainID(), invoice, amountToPromise, ip.channelAddress.Address, ip.deps.HermesAddress.Hex(), ip.deps.Ks, common.HexToAddress(ip.deps.Identity.Address))
+		msg, err := crypto.CreateExchangeMessage(ip.chainID(), invoice, amountToPromise, ip.channelAddress.Address, ip.deps.HermesAddress.Hex(), ip.deps.Ks, common.HexToAddress(ip.deps.Identity.Address))
+		if err != nil {
+			return nil, errors.Wrap(err, "could not create exchange message")
+		}
+
+		// TODO: we'd probably want to check if we have enough balance here
+		raised, err := ip.deps.ConsumerTotalsStorage.CompareAndSwap(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress, totalPromised, amountToPromise)
+		if err != nil {
+			return nil, errors.Wrap(err, "could not increment grand total")
+		}
+		if raised {
+			return msg, nil
+		}
+
+		// Another session or a balance update has raised the total meanwhile. Hermes would
+		// reject the signed amount, so it has to be calculated again.
+		log.Debug().Msg("Grand total has changed while signing a promise, will sign a new one")
+	}
+}
+
+func (ip *InvoicePayer) issueExchangeMessage(invoice crypto.Invoice) error {
+	// The total has to be raised before sending. Otherwise, it could be loaded from Hermes with
+	// this promise already in it, and the amount would be added a second time.
+	msg, err := ip.promise(invoice)
 	if err != nil {
-		return errors.Wrap(err, "could not create exchange message")
+		return err
 	}
 
 	err = ip.deps.PeerExchangeMessageSender.Send(*msg)
@@ -276,10 +337,7 @@ func (ip *InvoicePayer) issueExchangeMessage(invoice crypto.Invoice) error {
 	}
 
 	ip.publishInvoicePayedEvent(invoice)
-
-	// TODO: we'd probably want to check if we have enough balance here
-	err = ip.incrementGrandTotalPromised(*diff)
-	return errors.Wrap(err, "could not increment grand total")
+	return nil
 }
 
 func (ip *InvoicePayer) publishInvoicePayedEvent(invoice crypto.Invoice) {
@@ -292,6 +350,7 @@ func (ip *InvoicePayer) publishInvoicePayedEvent(invoice crypto.Invoice) {
 	}
 
 	ip.deps.EventBus.Publish(event.AppTopicInvoicePaid, event.AppEventInvoicePaid{
+		UUID:       ip.deps.SenderUUID,
 		ConsumerID: ip.deps.Identity,
 		SessionID:  ip.deps.SessionID,
 		Invoice:    invoice,
@@ -303,10 +362,28 @@ func (ip *InvoicePayer) Stop() {
 	ip.once.Do(func() {
 		log.Debug().Msg("Stopping...")
 		close(ip.stop)
+		if ip.deps.ReceiverStop != nil {
+			close(ip.deps.ReceiverStop)
+		}
 	})
 }
 
+// statisticsTopic is the statistics topic of this payer's connection. Without a sender
+// UUID it falls back to the topic of all connections, as before connections had topics.
+func (ip *InvoicePayer) statisticsTopic() string {
+	if ip.deps.SenderUUID == "" {
+		return connectionstate.AppTopicConnectionStatistics
+	}
+
+	return connectionstate.AppTopicConnectionStatisticsOf(ip.deps.SenderUUID)
+}
+
 func (ip *InvoicePayer) consumeDataTransferredEvent(e connectionstate.AppEventConnectionStatistics) {
+	// Another connection's traffic must not raise the amount this provider may charge.
+	if ip.deps.SenderUUID != "" && e.UUID != ip.deps.SenderUUID {
+		return
+	}
+
 	// From a server perspective, bytes up are the actual bytes the client downloaded(aka the bytes we pushed to the consumer)
 	// To lessen the confusion, I suggest having the bytes reversed on the session instance.
 	// This way, the session will show that it downloaded the bytes in a manner that is easier to comprehend.

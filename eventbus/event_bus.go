@@ -19,6 +19,7 @@ package eventbus
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	asaskevichEventBus "github.com/mysteriumnetwork/EventBus"
@@ -103,9 +104,11 @@ func (b *simplifiedEventBus) Publish(topic string, data interface{}) {
 
 	b.mu.RLock()
 	ids := b.sub[topic]
+	idsCopy := make([]string, len(ids))
+	copy(idsCopy, ids)
 	b.mu.RUnlock()
 
-	for _, id := range ids {
+	for _, id := range idsCopy {
 		b.bus.Publish(topic+id, data)
 	}
 }
@@ -131,9 +134,17 @@ var logLevelsByTopic = map[string]zerolog.Level{
 	"hermes_promise_received":  zerolog.TraceLevel,
 }
 
+// levelFor returns the log level of a topic. A scoped topic, "base:scope", logs like its
+// base topic unless it has a level of its own.
 func levelFor(topic string) zerolog.Level {
 	if level, exist := logLevelsByTopic[topic]; exist {
 		return level
+	}
+
+	if base, _, scoped := strings.Cut(topic, ":"); scoped {
+		if level, exist := logLevelsByTopic[base]; exist {
+			return level
+		}
 	}
 
 	return zerolog.DebugLevel

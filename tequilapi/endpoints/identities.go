@@ -26,16 +26,18 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/gin-gonic/gin"
 	"github.com/mysteriumnetwork/go-rest/apierror"
+	"github.com/mysteriumnetwork/node/consumer/migration"
 	"github.com/mysteriumnetwork/payments/client"
 	"github.com/pkg/errors"
 
 	"github.com/mysteriumnetwork/node/config"
-	"github.com/mysteriumnetwork/node/core/payout"
+	"github.com/mysteriumnetwork/node/core/beneficiary"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/identity/registry"
 	identity_selector "github.com/mysteriumnetwork/node/identity/selector"
 	pingpong_event "github.com/mysteriumnetwork/node/session/pingpong/event"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
+	"github.com/mysteriumnetwork/node/tequilapi/middlewares"
 	"github.com/mysteriumnetwork/node/tequilapi/utils"
 	"github.com/rs/zerolog/log"
 )
@@ -59,20 +61,22 @@ type providerChannel interface {
 
 type identityMover interface {
 	Import(blob []byte, currPass, newPass string) (identity.Identity, error)
+	Export(address, currPass, newPass string) ([]byte, error)
 }
 
 type identitiesAPI struct {
-	mover            identityMover
-	idm              identity.Manager
-	selector         identity_selector.Handler
-	registry         registry.IdentityRegistry
-	addressProvider  AddressProvider
-	balanceProvider  balanceProvider
-	earningsProvider earningsProvider
-	bc               providerChannel
-	transactor       Transactor
-	bprovider        beneficiaryProvider
-	addressStorage   *payout.AddressStorage
+	mover              identityMover
+	idm                identity.Manager
+	selector           identity_selector.Handler
+	registry           registry.IdentityRegistry
+	addressProvider    AddressProvider
+	balanceProvider    balanceProvider
+	earningsProvider   earningsProvider
+	bc                 providerChannel
+	transactor         Transactor
+	bprovider          beneficiaryProvider
+	beneficiaryStorage beneficiary.BeneficiaryStorage
+	hermesMigrator     *migration.HermesMigrator
 }
 
 // AddressProvider provides sc addresses.
@@ -84,14 +88,15 @@ type AddressProvider interface {
 }
 
 // swagger:operation GET /identities Identity listIdentities
-// ---
-// summary: Returns identities
-// description: Returns list of identities
-// responses:
-//   200:
-//     description: List of identities
-//     schema:
-//       "$ref": "#/definitions/ListIdentitiesResponse"
+//
+//	---
+//	summary: Returns identities
+//	description: Returns list of identities
+//	responses:
+//	  200:
+//	    description: List of identities
+//	    schema:
+//	      "$ref": "#/definitions/ListIdentitiesResponse"
 func (ia *identitiesAPI) List(c *gin.Context) {
 	ids := ia.idm.GetIdentities()
 	idsDTO := contract.NewIdentityListResponse(ids)
@@ -99,28 +104,29 @@ func (ia *identitiesAPI) List(c *gin.Context) {
 }
 
 // swagger:operation PUT /identities/current Identity currentIdentity
-// ---
-// summary: Returns my current identity
-// description: Tries to retrieve the last used identity, the first identity, or creates and returns a new identity
-// parameters:
-//   - in: body
-//     name: body
-//     description: Parameter in body (passphrase) required for creating new identity
-//     schema:
-//       $ref: "#/definitions/IdentityCurrentRequestDTO"
-// responses:
-//   200:
-//     description: Unlocked identity returned
-//     schema:
-//       "$ref": "#/definitions/IdentityRefDTO"
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Returns my current identity
+//	description: Tries to retrieve the last used identity, the first identity, or creates and returns a new identity
+//	parameters:
+//	  - in: body
+//	    name: body
+//	    description: Parameter in body (passphrase) required for creating new identity
+//	    schema:
+//	      $ref: "#/definitions/IdentityCurrentRequestDTO"
+//	responses:
+//	  200:
+//	    description: Unlocked identity returned
+//	    schema:
+//	      "$ref": "#/definitions/IdentityRefDTO"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ia *identitiesAPI) Current(c *gin.Context) {
 	var req contract.IdentityCurrentRequest
 	err := json.NewDecoder(c.Request.Body).Decode(&req)
@@ -152,28 +158,29 @@ func (ia *identitiesAPI) Current(c *gin.Context) {
 }
 
 // swagger:operation POST /identities Identity createIdentity
-// ---
-// summary: Creates new identity
-// description: Creates identity and stores in keystore encrypted with passphrase
-// parameters:
-//   - in: body
-//     name: body
-//     description: Parameter in body (passphrase) required for creating new identity
-//     schema:
-//       $ref: "#/definitions/IdentityCreateRequestDTO"
-// responses:
-//   200:
-//     description: Identity created
-//     schema:
-//       "$ref": "#/definitions/IdentityRefDTO"
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Creates new identity
+//	description: Creates identity and stores in keystore encrypted with passphrase
+//	parameters:
+//	  - in: body
+//	    name: body
+//	    description: Parameter in body (passphrase) required for creating new identity
+//	    schema:
+//	      $ref: "#/definitions/IdentityCreateRequestDTO"
+//	responses:
+//	  200:
+//	    description: Identity created
+//	    schema:
+//	      "$ref": "#/definitions/IdentityRefDTO"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ia *identitiesAPI) Create(c *gin.Context) {
 	var req contract.IdentityCreateRequest
 	err := json.NewDecoder(c.Request.Body).Decode(&req)
@@ -197,36 +204,82 @@ func (ia *identitiesAPI) Create(c *gin.Context) {
 	utils.WriteAsJSON(idDTO, c.Writer)
 }
 
+// swagger:operation POST /export export Identity
+//
+//	---
+//	summary: Exports a given identity
+//	description: Creates identity and stores in keystore encrypted with passphrase
+//	parameters:
+//	  - in: body
+//	    name: body
+//	    description: Parameter in body (passphrase) required for creating new identity
+//	    schema:
+//	      $ref: "#/definitions/IdentityExportRequestDTO"
+//	responses:
+//	  200:
+//	    description: Identity created
+//	    schema:
+//	      "$ref": "#/definitions/IdentityExportResponseDTO"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+func (ia *identitiesAPI) Export(c *gin.Context) {
+	var req contract.IdentityExportRequest
+	err := json.NewDecoder(c.Request.Body).Decode(&req)
+	if err != nil {
+		c.Error(apierror.ParseFailed())
+		return
+	}
+
+	if err := req.Validate(); err != nil {
+		c.Error(err)
+		return
+	}
+
+	resp, err := ia.mover.Export(req.Identity, "", req.NewPassphrase)
+	if err != nil {
+		c.Error(err)
+		return
+	}
+	c.Writer.Write(resp)
+}
+
 // swagger:operation PUT /identities/{id}/unlock Identity unlockIdentity
-// ---
-// summary: Unlocks identity
-// description: Uses passphrase to decrypt identity stored in keystore
-// parameters:
-// - in: path
-//   name: id
-//   description: Identity stored in keystore
-//   type: string
-//   required: true
-// - in: body
-//   name: body
-//   description: Parameter in body (passphrase) required for unlocking identity
-//   schema:
-//     $ref: "#/definitions/IdentityUnlockRequestDTO"
-// responses:
-//   202:
-//     description: Identity unlocked
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   403:
-//     description: Unlock failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   404:
-//     description: ID not found
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Unlocks identity
+//	description: Uses passphrase to decrypt identity stored in keystore
+//	parameters:
+//	- in: path
+//	  name: id
+//	  description: Identity stored in keystore
+//	  type: string
+//	  required: true
+//	- in: body
+//	  name: body
+//	  description: Parameter in body (passphrase) required for unlocking identity
+//	  schema:
+//	    $ref: "#/definitions/IdentityUnlockRequestDTO"
+//	responses:
+//	  202:
+//	    description: Identity unlocked
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  403:
+//	    description: Unlock failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  404:
+//	    description: ID not found
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ia *identitiesAPI) Unlock(c *gin.Context) {
 	address := c.Param("id")
 	id, err := ia.idm.GetIdentity(address)
@@ -257,24 +310,25 @@ func (ia *identitiesAPI) Unlock(c *gin.Context) {
 }
 
 // swagger:operation PUT /identities/{id}/balance/refresh Identity balance
-// ---
-// summary: Refresh balance of given identity
-// description: Refresh balance of given identity
-// parameters:
-//   - in: path
-//     name: id
-//     description: hex address of identity
-//     type: string
-//     required: true
-// responses:
-//   200:
-//     description: Updated balance
-//     schema:
-//       "$ref": "#/definitions/BalanceDTO"
-//   404:
-//     description: ID not found
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Refresh balance of given identity
+//	description: Refresh balance of given identity
+//	parameters:
+//	  - in: path
+//	    name: id
+//	    description: hex address of identity
+//	    type: string
+//	    required: true
+//	responses:
+//	  200:
+//	    description: Updated balance
+//	    schema:
+//	      "$ref": "#/definitions/BalanceDTO"
+//	  404:
+//	    description: ID not found
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ia *identitiesAPI) BalanceRefresh(c *gin.Context) {
 	address := c.Param("id")
 	id, err := ia.idm.GetIdentity(address)
@@ -292,28 +346,29 @@ func (ia *identitiesAPI) BalanceRefresh(c *gin.Context) {
 }
 
 // swagger:operation GET /identities/{id} Identity getIdentity
-// ---
-// summary: Get identity
-// description: Provide identity details
-// parameters:
-//   - in: path
-//     name: id
-//     description: hex address of identity
-//     type: string
-//     required: true
-// responses:
-//   200:
-//     description: Identity retrieved
-//     schema:
-//       "$ref": "#/definitions/IdentityRefDTO"
-//   404:
-//     description: ID not found
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Get identity
+//	description: Provide identity details
+//	parameters:
+//	  - in: path
+//	    name: id
+//	    description: hex address of identity
+//	    type: string
+//	    required: true
+//	responses:
+//	  200:
+//	    description: Identity retrieved
+//	    schema:
+//	      "$ref": "#/definitions/IdentityRefDTO"
+//	  404:
+//	    description: ID not found
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ia *identitiesAPI) Get(c *gin.Context) {
 	address := c.Param("id")
 	id, err := ia.idm.GetIdentity(address)
@@ -380,28 +435,29 @@ func (ia *identitiesAPI) Get(c *gin.Context) {
 }
 
 // swagger:operation GET /identities/{id}/registration Identity identityRegistration
-// ---
-// summary: Provide identity registration status
-// description: Provides registration status for given identity, if identity is not registered - provides additional data required for identity registration
-// parameters:
-//   - in: path
-//     name: id
-//     description: hex address of identity
-//     type: string
-//     required: true
-// responses:
-//   200:
-//     description: Status retrieved
-//     schema:
-//       "$ref": "#/definitions/IdentityRegistrationResponseDTO"
-//   404:
-//     description: ID not found
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Provide identity registration status
+//	description: Provides registration status for given identity, if identity is not registered - provides additional data required for identity registration
+//	parameters:
+//	  - in: path
+//	    name: id
+//	    description: hex address of identity
+//	    type: string
+//	    required: true
+//	responses:
+//	  200:
+//	    description: Status retrieved
+//	    schema:
+//	      "$ref": "#/definitions/IdentityRegistrationResponseDTO"
+//	  404:
+//	    description: ID not found
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ia *identitiesAPI) RegistrationStatus(c *gin.Context) {
 	address := c.Param("id")
 	id, err := ia.idm.GetIdentity(address)
@@ -424,24 +480,25 @@ func (ia *identitiesAPI) RegistrationStatus(c *gin.Context) {
 }
 
 // swagger:operation GET /identities/{id}/beneficiary Identity beneficiary address
-// ---
-// summary: Provide identity beneficiary address
-// description: Provides beneficiary address for given identity
-// parameters:
-//   - in: path
-//     name: id
-//     description: hex address of identity
-//     type: string
-//     required: true
-// responses:
-//   200:
-//     description: Beneficiary retrieved
-//     schema:
-//       "$ref": "#/definitions/IdentityBeneficiaryResponseDTO"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Provide identity beneficiary address
+//	description: Provides beneficiary address for given identity
+//	parameters:
+//	  - in: path
+//	    name: id
+//	    description: hex address of identity
+//	    type: string
+//	    required: true
+//	responses:
+//	  200:
+//	    description: Beneficiary retrieved
+//	    schema:
+//	      "$ref": "#/definitions/IdentityBeneficiaryResponseDTO"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ia *identitiesAPI) Beneficiary(c *gin.Context) {
 	address := c.Param("id")
 	identity := common.HexToAddress(address)
@@ -450,24 +507,11 @@ func (ia *identitiesAPI) Beneficiary(c *gin.Context) {
 		utils.ForwardError(c, err, apierror.Internal("Failed to get beneficiary address", contract.ErrCodeBeneficiaryGet))
 		return
 	}
-	chainID := config.GetInt64(config.FlagChainID)
-	isChannel := false
-	hermeses, err := ia.addressProvider.GetKnownHermeses(chainID)
+
+	isChannel, err := isBenenficiarySetToChannel(ia.addressProvider, config.GetInt64(config.FlagChainID), identity, beneficiary)
 	if err != nil {
-		utils.ForwardError(c, err, apierror.Internal("Failed to get list of known hermeses", contract.ErrCodeBeneficiaryGet))
+		utils.ForwardError(c, err, apierror.Internal("Failed to check if beneficiary is set to channel address", contract.ErrCodeBeneficiaryGet))
 		return
-	}
-	for _, h := range hermeses {
-		channelAddr, err := ia.addressProvider.GetHermesChannelAddress(chainID, identity, h)
-		if err != nil {
-			log.Err(err).Msgf("could not generate channel address for chain %d and hermes %s", chainID, h.Hex())
-			utils.ForwardError(c, err, apierror.Internal("Failed to generate channel address", contract.ErrCodeBeneficiaryGet))
-			return
-		}
-		if channelAddr == beneficiary {
-			isChannel = true
-			break
-		}
 	}
 
 	registrationDataDTO := &contract.IdentityBeneficiaryResponse{
@@ -478,32 +522,33 @@ func (ia *identitiesAPI) Beneficiary(c *gin.Context) {
 }
 
 // swagger:operation POST /identities-import Identities importIdentity
-// ---
-// summary: Imports a given identity.
-// description: Imports a given identity returning it is a blob of text which can later be used to import it back.
-// parameters:
-// - in: body
-//   name: body
-//   description: Parameter in body used to import an identity.
-//   schema:
-//     $ref: "#/definitions/IdentityImportRequest"
-// responses:
-//   200:
-//     description: Unlocked identity returned
-//     schema:
-//       "$ref": "#/definitions/IdentityRefDTO"
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   422:
-//     description: Unable to process the request at this point
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Imports a given identity.
+//	description: Imports a given identity returning it is a blob of text which can later be used to import it back.
+//	parameters:
+//	- in: body
+//	  name: body
+//	  description: Parameter in body used to import an identity.
+//	  schema:
+//	    $ref: "#/definitions/IdentityImportRequest"
+//	responses:
+//	  200:
+//	    description: Unlocked identity returned
+//	    schema:
+//	      "$ref": "#/definitions/IdentityRefDTO"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  422:
+//	    description: Unable to process the request at this point
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ia *identitiesAPI) Import(c *gin.Context) {
 	var req contract.IdentityImportRequest
 	if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
@@ -533,83 +578,179 @@ func (ia *identitiesAPI) Import(c *gin.Context) {
 	utils.WriteAsJSON(idDTO, c.Writer)
 }
 
-// swagger:operation GET /identities/:id/payout-address
-// ---
-// summary: Get payout address
-// description: Get payout address stored locally
-// parameters:
-// - in: path
-//   name: id
-//   description: Identity stored in keystore
-//   type: string
-//   required: true
-// responses:
-//   200:
-//     description: Unlocked identity returned
-//     schema:
-//       "$ref": "#/definitions/PayoutAddressRequest"
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
-func (ia *identitiesAPI) GetPayoutAddress(c *gin.Context) {
+// swagger:operation GET /identities/:id/beneficiary-async
+//
+//	---
+//	summary: Get beneficiary address
+//	description: Get beneficiary address stored locally
+//	parameters:
+//	- in: path
+//	  name: id
+//	  description: Identity stored in keystore
+//	  type: string
+//	  required: true
+//	responses:
+//	  200:
+//	    description: Local beneficiary address returned
+//	    schema:
+//	      "$ref": "#/definitions/BeneficiaryAddressRequest"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+func (ia *identitiesAPI) GetBeneficiaryAddressAsync(c *gin.Context) {
 	id := c.Param("id")
-	addr, err := ia.addressStorage.Address(id)
+	addr, err := ia.beneficiaryStorage.Address(id)
 	if err != nil {
-		if errors.Is(err, payout.ErrNotFound) {
-			utils.WriteAsJSON(contract.PayoutAddressRequest{}, c.Writer)
+		if errors.Is(err, beneficiary.ErrNotFound) {
+			utils.WriteAsJSON(contract.BeneficiaryAddressRequest{}, c.Writer)
 			return
 		}
-		c.Error(apierror.Internal("Failed to get payout address", contract.ErrCodeIDGetPayoutAddress))
+		c.Error(apierror.Internal("Failed to get beneficiary address", contract.ErrCodeIDGetBeneficiaryAddress))
 		return
 	}
 
-	utils.WriteAsJSON(contract.PayoutAddressRequest{Address: addr}, c.Writer)
+	utils.WriteAsJSON(contract.BeneficiaryAddressRequest{Address: addr}, c.Writer)
 }
 
-// swagger:operation PUT /identities/:id/payout-address
-// ---
-// summary: Save payout address
-// description: Stores payout address locally
-// parameters:
-// - in: path
-//   name: id
-//   description: Identity stored in keystore
-//   type: string
-//   required: true
-// - in: body
-//   name: body
-//   description: Payout address request.
-//   schema:
-//     $ref: "#/definitions/PayoutAddressRequest"
-// responses:
-//   200:
-//     description: Unlocked identity returned
-//     schema:
-//       "$ref": "#/definitions/PayoutAddressRequest"
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-func (ia *identitiesAPI) SavePayoutAddress(c *gin.Context) {
-	var par contract.PayoutAddressRequest
+// swagger:operation POST /identities/:id/beneficiary-async
+//
+//	---
+//	summary: Save beneficiary address to local storage
+//	description: Stores beneficiary address locally
+//	parameters:
+//	- in: path
+//	  name: id
+//	  description: Identity stored in keystore
+//	  type: string
+//	  required: true
+//	- in: body
+//	  name: body
+//	  description: Beneficiary address request.
+//	  schema:
+//	    $ref: "#/definitions/BeneficiaryAddressRequest"
+//	responses:
+//	  200:
+//	    description: Local beneficiary address returned
+//	    schema:
+//	      "$ref": "#/definitions/BeneficiaryChangeRequest"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+func (ia *identitiesAPI) SaveBeneficiaryAddressAsync(c *gin.Context) {
+	var par contract.BeneficiaryAddressRequest
 	if err := json.NewDecoder(c.Request.Body).Decode(&par); err != nil {
 		c.Error(apierror.ParseFailed())
 		return
 	}
 
 	id := c.Param("id")
-	err := ia.addressStorage.Save(id, par.Address)
+	err := ia.beneficiaryStorage.Save(id, par.Address)
 	if err != nil {
-		c.Error(apierror.BadRequest("Invalid address", contract.ErrCodeIDSavePayoutAddress))
+		c.Error(apierror.BadRequest("Invalid address", contract.ErrCodeIDSaveBeneficiaryAddress))
 		return
 	}
 
 	utils.WriteAsJSON(par, c.Writer)
+}
+
+// swagger:operation POST /identities/:id/migrate-hermes
+//
+//	---
+//	summary: Migrate Hermes
+//	description: Migrate from old to new Hermes
+//	parameters:
+//	- in: path
+//	  name: id
+//	  description: Identity stored in keystore
+//	  type: string
+//	  required: true
+//	responses:
+//	  200:
+//	    description: Successfully migrated
+//	  403:
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+func (ia *identitiesAPI) MigrateHermes(c *gin.Context) {
+	id := c.Param("id")
+	if !ia.idm.IsUnlocked(id) {
+		c.Error(apierror.Forbidden("Identity is locked", contract.ErrCodeIDLocked))
+		return
+	}
+	err := ia.hermesMigrator.Start(id)
+	if err != nil {
+		c.Error(apierror.Internal(err.Error(), contract.ErrCodeHermesMigration))
+		log.Err(err).Msgf("could not migrate identity %s", id)
+		return
+	}
+
+	c.Status(http.StatusOK)
+}
+
+// swagger:operation GEY /identities/:id/migrate-hermes/status
+//
+//	---
+//	summary: Migration Hermes status
+//	description: Migrate from old to new Hermes
+//	parameters:
+//	- in: path
+//	  name: id
+//	  description: Identity stored in keystore
+//	  type: string
+//	  required: true
+//	responses:
+//	  200:
+//	    description: Successfully migrated
+//	    schema:
+//	      "$ref": "#/definitions/MigrationStatusResponse"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+func (ia *identitiesAPI) MigrationHermesStatus(c *gin.Context) {
+	id := c.Param("id")
+	r, err := ia.hermesMigrator.IsMigrationRequired(id)
+	if err != nil {
+		c.Error(apierror.Internal("Failed to check migration status", contract.ErrCodeCheckHermesMigrationStatus))
+		log.Err(err).Msgf("could not check Hermes migration status, id: %s", id)
+		return
+	}
+
+	var status contract.MigrationStatus
+	if r {
+		status = contract.MigrationStatusRequired
+	} else {
+		status = contract.MigrationStatusFinished
+	}
+
+	utils.WriteAsJSON(contract.MigrationStatusResponse{Status: status}, c.Writer)
+}
+
+func isBenenficiarySetToChannel(addressProvider addressProvider, chainID int64, identity, beneficiary common.Address) (bool, error) {
+	hermeses, err := addressProvider.GetKnownHermeses(chainID)
+	if err != nil {
+		return false, fmt.Errorf("failed to get list of known hermeses: %w", err)
+	}
+	for _, h := range hermeses {
+		channelAddr, err := addressProvider.GetHermesChannelAddress(chainID, identity, h)
+		if err != nil {
+			log.Err(err).Msgf("could not generate channel address for chain %d and hermes %s", chainID, h.Hex())
+			return false, fmt.Errorf("failed to generate channel address: %w", err)
+		}
+		if channelAddr == beneficiary {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // AddRoutesForIdentities creates /identities endpoint on tequilapi service
@@ -624,20 +765,22 @@ func AddRoutesForIdentities(
 	transactor Transactor,
 	bprovider beneficiaryProvider,
 	mover identityMover,
-	addressStorage *payout.AddressStorage,
+	addressStorage beneficiary.BeneficiaryStorage,
+	hermesMigrator *migration.HermesMigrator,
 ) func(*gin.Engine) error {
 	idAPI := &identitiesAPI{
-		mover:            mover,
-		idm:              idm,
-		selector:         selector,
-		registry:         registry,
-		balanceProvider:  balanceProvider,
-		addressProvider:  addressProvider,
-		earningsProvider: earningsProvider,
-		bc:               bc,
-		transactor:       transactor,
-		bprovider:        bprovider,
-		addressStorage:   addressStorage,
+		mover:              mover,
+		idm:                idm,
+		selector:           selector,
+		registry:           registry,
+		balanceProvider:    balanceProvider,
+		addressProvider:    addressProvider,
+		earningsProvider:   earningsProvider,
+		bc:                 bc,
+		transactor:         transactor,
+		bprovider:          bprovider,
+		beneficiaryStorage: addressStorage,
+		hermesMigrator:     hermesMigrator,
 	}
 	return func(e *gin.Engine) error {
 		identityGroup := e.Group("/identities")
@@ -650,9 +793,13 @@ func AddRoutesForIdentities(
 			identityGroup.PUT("/:id/unlock", idAPI.Unlock)
 			identityGroup.GET("/:id/registration", idAPI.RegistrationStatus)
 			identityGroup.GET("/:id/beneficiary", idAPI.Beneficiary)
-			identityGroup.GET("/:id/payout-address", idAPI.GetPayoutAddress)
-			identityGroup.PUT("/:id/payout-address", idAPI.SavePayoutAddress)
+			identityGroup.GET("/:id/beneficiary-async", idAPI.GetBeneficiaryAddressAsync)
+			identityGroup.POST("/:id/beneficiary-async", idAPI.SaveBeneficiaryAddressAsync)
 			identityGroup.PUT("/:id/balance/refresh", idAPI.BalanceRefresh)
+			identityGroup.POST("/:id/migrate-hermes", idAPI.MigrateHermes)
+			identityGroup.GET("/:id/migrate-hermes/status", idAPI.MigrationHermesStatus)
+			identityGroup.POST("/export", middlewares.NewLocalhostOnlyFilter(), idAPI.Export)
+
 		}
 		e.POST("/identities-import", idAPI.Import)
 		return nil

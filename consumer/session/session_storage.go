@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/asdine/storm/v3"
+	"github.com/rs/zerolog/log"
+
 	"github.com/mysteriumnetwork/node/core/connection/connectionstate"
 	"github.com/mysteriumnetwork/node/core/storage/boltdb"
 	"github.com/mysteriumnetwork/node/eventbus"
@@ -31,7 +33,6 @@ import (
 	session_node "github.com/mysteriumnetwork/node/session"
 	session_event "github.com/mysteriumnetwork/node/session/event"
 	pingpong_event "github.com/mysteriumnetwork/node/session/pingpong/event"
-	"github.com/rs/zerolog/log"
 )
 
 const sessionStorageBucketName = "session-history"
@@ -45,16 +46,185 @@ type Storage struct {
 
 	mu             sync.RWMutex
 	sessionsActive map[session_node.ID]History
+
+	writeQueue chan func()
+	stopQueue  chan struct{}
 }
 
 // NewSessionStorage creates session repository with given dependencies.
 func NewSessionStorage(storage *boltdb.Bolt) *Storage {
-	return &Storage{
+	s := &Storage{
 		storage:    storage,
 		timeGetter: time.Now,
 
 		sessionsActive: make(map[session_node.ID]History),
+		writeQueue:     make(chan func(), 100),
+		stopQueue:      make(chan struct{}),
 	}
+	go s.writeWorker()
+	return s
+}
+
+func (repo *Storage) writeWorker() {
+	for {
+		select {
+		case fn := <-repo.writeQueue:
+			fn()
+		case <-repo.stopQueue:
+			return
+		}
+	}
+}
+
+// Close stops the background write worker.
+func (repo *Storage) Close() {
+	close(repo.stopQueue)
+}
+
+// Pruning limits: how many sessions one write transaction deletes, how long to
+// pause between batches so other writers get the storage lock, and how long to
+// wait after start before the first run.
+var (
+	pruneBatchSize      = 500
+	pruneBatchPause     = 100 * time.Millisecond
+	retentionStartDelay = time.Minute
+)
+
+// StartRetention deletes ended sessions older than retention shortly after
+// start and then every interval, until Close. Without it the history grows
+// forever, and a large history slows down every write to the node database.
+// A zero or negative retention keeps the history forever.
+func (repo *Storage) StartRetention(retention, interval time.Duration) {
+	if retention <= 0 || interval <= 0 {
+		return
+	}
+
+	go func() {
+		timer := time.NewTimer(retentionStartDelay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-repo.stopQueue:
+				return
+			case <-timer.C:
+			}
+
+			deleted, err := repo.Prune(retention)
+			if err != nil {
+				log.Error().Err(err).Msg("Failed to prune session history")
+			} else if deleted > 0 {
+				log.Info().Msgf("Pruned %d sessions older than %s from session history", deleted, retention)
+			}
+			timer.Reset(interval)
+		}
+	}()
+}
+
+// Prune deletes sessions whose last activity is older than retention, except
+// sessions that are still active. It returns how many sessions it deleted.
+func (repo *Storage) Prune(retention time.Duration) (int, error) {
+	cutoff := repo.timeGetter().UTC().Add(-retention)
+	total := 0
+	for {
+		deleted, err := repo.pruneBatch(cutoff)
+		total += deleted
+		if err != nil || deleted < pruneBatchSize {
+			return total, err
+		}
+
+		select {
+		case <-repo.stopQueue:
+			return total, nil
+		case <-time.After(pruneBatchPause):
+		}
+	}
+}
+
+func (repo *Storage) pruneBatch(cutoff time.Time) (int, error) {
+	matcher := &expiredSession{cutoff: cutoff, active: repo.activeSessionIDs()}
+
+	// Find runs in a bolt read transaction, which does not block writers, so it
+	// does not take the storage lock: scanning a large history must not stall
+	// session writes.
+	var expired []History
+	err := repo.storage.DB().
+		From(sessionStorageBucketName).
+		Select(matcher).
+		Limit(pruneBatchSize).
+		Find(&expired)
+	if errors.Is(err, storm.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	repo.storage.Lock()
+	defer repo.storage.Unlock()
+
+	tx, err := repo.storage.DB().From(sessionStorageBucketName).Begin(true)
+	if err != nil {
+		return 0, err
+	}
+	for i := range expired {
+		if err := tx.DeleteStruct(&expired[i]); err != nil && !errors.Is(err, storm.ErrNotFound) {
+			_ = tx.Rollback()
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(expired), nil
+}
+
+func (repo *Storage) activeSessionIDs() map[session_node.ID]struct{} {
+	repo.mu.RLock()
+	defer repo.mu.RUnlock()
+
+	ids := make(map[session_node.ID]struct{}, len(repo.sessionsActive))
+	for id := range repo.sessionsActive {
+		ids[id] = struct{}{}
+	}
+	return ids
+}
+
+// expiredSession matches stored sessions that are not active and whose last
+// activity is before cutoff.
+type expiredSession struct {
+	cutoff time.Time
+	active map[session_node.ID]struct{}
+}
+
+func (m *expiredSession) Match(i interface{}) (bool, error) {
+	var session History
+	switch v := i.(type) {
+	case *History:
+		session = *v
+	case History:
+		session = v
+	default:
+		return false, nil
+	}
+
+	if _, ok := m.active[session.SessionID]; ok {
+		return false, nil
+	}
+	return lastActivity(session).Before(m.cutoff), nil
+}
+
+func lastActivity(session History) time.Time {
+	if session.Updated.After(session.Started) {
+		return session.Updated
+	}
+	return session.Started
+}
+
+// waitForQueue blocks until all queued writes have been processed.
+func (repo *Storage) waitForQueue() {
+	done := make(chan struct{})
+	repo.writeQueue <- func() { close(done) }
+	<-done
 }
 
 // Subscribe subscribes to relevant events of event bus.
@@ -68,13 +238,13 @@ func (repo *Storage) Subscribe(bus eventbus.Subscriber) error {
 	if err := bus.SubscribeAsync(session_event.AppTopicTokensEarned, repo.consumeServiceSessionEarningsEvent); err != nil {
 		return err
 	}
-	if err := bus.Subscribe(connectionstate.AppTopicConnectionSession, repo.consumeConnectionSessionEvent); err != nil {
+	if err := bus.SubscribeAsync(connectionstate.AppTopicConnectionSession, repo.consumeConnectionSessionEvent); err != nil {
 		return err
 	}
 	if err := bus.Subscribe(connectionstate.AppTopicConnectionStatistics, repo.consumeConnectionStatisticsEvent); err != nil {
 		return err
 	}
-	return bus.Subscribe(pingpong_event.AppTopicInvoicePaid, repo.consumeConnectionSpendingEvent)
+	return bus.SubscribeAsync(pingpong_event.AppTopicInvoicePaid, repo.consumeConnectionSpendingEvent)
 }
 
 // GetAll returns array of all sessions.
@@ -273,65 +443,103 @@ func (repo *Storage) consumeConnectionStatisticsEvent(e connectionstate.AppEvent
 
 func (repo *Storage) consumeConnectionSpendingEvent(e pingpong_event.AppEventInvoicePaid) {
 	repo.mu.Lock()
-	defer repo.mu.Unlock()
-
 	sessionID := session_node.ID(e.SessionID)
+
 	row, ok := repo.activeSession(sessionID)
 	if !ok {
+		repo.mu.Unlock()
 		return
 	}
 	row.Updated = repo.timeGetter().UTC()
 	row.Tokens = e.Invoice.AgreementTotal
+	repo.mu.Unlock()
 
-	err := repo.storage.Update(sessionStorageBucketName, &row)
-	if err != nil {
-		log.Error().Err(err).Msgf("Session %v update failed", sessionID)
-		return
+	fn := func() {
+		err := repo.storage.Update(sessionStorageBucketName, &row)
+		if err != nil {
+			log.Error().Err(err).Msgf("Session %v update failed", sessionID)
+			return
+		}
+
+		repo.mu.Lock()
+		repo.sessionsActive[sessionID] = row
+		repo.mu.Unlock()
+		log.Debug().Msgf("Session %v updated", sessionID)
 	}
-
-	repo.sessionsActive[sessionID] = row
-	log.Debug().Msgf("Session %v updated", sessionID)
+	select {
+	case repo.writeQueue <- fn:
+	case <-repo.stopQueue:
+		log.Warn().Msgf("Session storage closed, dropping spending update for %v", sessionID)
+	default:
+		log.Warn().Msgf("Session write queue full, dropping spending update for %v", sessionID)
+	}
 }
 
 func (repo *Storage) handleEndedEvent(sessionID session_node.ID) {
-	repo.mu.RLock()
-	defer repo.mu.RUnlock()
+	repo.mu.Lock()
 
 	row, ok := repo.sessionsActive[sessionID]
 	if !ok {
+		repo.mu.Unlock()
 		log.Warn().Msgf("Can't find session %v to update", sessionID)
 		return
 	}
+
 	row.Updated = repo.timeGetter().UTC()
 	row.Status = StatusCompleted
+	repo.mu.Unlock()
 
-	err := repo.storage.Update(sessionStorageBucketName, &row)
-	if err != nil {
-		log.Error().Err(err).Msgf("Session %v update failed", sessionID)
-		return
+	fn := func() {
+		err := repo.storage.Update(sessionStorageBucketName, &row)
+		if err != nil {
+			log.Error().Err(err).Msgf("Session %v update failed", sessionID)
+			return
+		}
+
+		repo.mu.Lock()
+		delete(repo.sessionsActive, sessionID)
+		repo.mu.Unlock()
+		log.Debug().Msgf("Session %v updated with final data", sessionID)
 	}
-
-	delete(repo.sessionsActive, sessionID)
-	log.Debug().Msgf("Session %v updated with final data", sessionID)
+	select {
+	case repo.writeQueue <- fn:
+	case <-repo.stopQueue:
+		log.Warn().Msgf("Session storage closed, dropping end-event update for %v", sessionID)
+	default:
+		log.Warn().Msgf("Session write queue full, dropping end-event update for %v", sessionID)
+	}
 }
 
 func (repo *Storage) handleCreatedEvent(sessionID session_node.ID) {
 	repo.mu.Lock()
-	defer repo.mu.Unlock()
 
 	row, ok := repo.sessionsActive[sessionID]
 	if !ok {
+		repo.mu.Unlock()
 		log.Warn().Msgf("Can't find session %v to store", sessionID)
 		return
 	}
+
 	row.Status = StatusNew
+	repo.mu.Unlock()
 
-	err := repo.storage.Store(sessionStorageBucketName, &row)
-	if err != nil {
-		log.Error().Err(err).Msgf("Session %v insert failed", row.SessionID)
-		return
+	fn := func() {
+		err := repo.storage.Store(sessionStorageBucketName, &row)
+		if err != nil {
+			log.Error().Err(err).Msgf("Session %v insert failed", row.SessionID)
+			return
+		}
+
+		repo.mu.Lock()
+		repo.sessionsActive[sessionID] = row
+		repo.mu.Unlock()
+		log.Debug().Msgf("Session %v saved", row.SessionID)
 	}
-
-	repo.sessionsActive[sessionID] = row
-	log.Debug().Msgf("Session %v saved", row.SessionID)
+	select {
+	case repo.writeQueue <- fn:
+	case <-repo.stopQueue:
+		log.Warn().Msgf("Session storage closed, dropping create-event for %v", sessionID)
+	default:
+		log.Warn().Msgf("Session write queue full, dropping create-event for %v", sessionID)
+	}
 }

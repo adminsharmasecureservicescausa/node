@@ -45,7 +45,7 @@ func (options *NodeOptions) Check() error {
 	}
 	// openvpn returns exit code 1 in case of --version parameter, if anything else is returned - treat as error
 	// with newer versions openvpn seems to have fixed the exit code 1 mistake, they now return a zero as they should.
-	if exitCode != 1 || exitCode == 0 {
+	if exitCode != 0 {
 		log.Error().Msg("Check failed. Output of executed command: " + string(outputBuffer))
 		return errors.New("unexpected openvpn exit code: " + strconv.Itoa(exitCode))
 	}
@@ -72,8 +72,8 @@ func (options *NodeOptions) Check() error {
 	return nil
 }
 
-//given error value from cmd.Wait() extract exit code if possible, otherwise returns error itself
-//this is ugly but there is no standart and os independent way to extract exit status in golang
+// given error value from cmd.Wait() extract exit code if possible, otherwise returns error itself
+// this is ugly but there is no standart and os independent way to extract exit status in golang
 func extractExitCodeFromCmdResult(cmdResult error) (int, error) {
 	exitError, ok := cmdResult.(*exec.ExitError)
 	if !ok {

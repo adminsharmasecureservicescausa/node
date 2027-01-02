@@ -18,9 +18,11 @@
 package packages
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
+	"strings"
 	"text/template"
 
 	"github.com/magefile/mage/mg"
@@ -29,34 +31,44 @@ import (
 
 	"github.com/mysteriumnetwork/go-ci/env"
 	"github.com/mysteriumnetwork/go-ci/job"
-	"github.com/mysteriumnetwork/go-ci/shell"
 	"github.com/mysteriumnetwork/node/ci/deb"
-	"github.com/mysteriumnetwork/node/ci/storage"
 	"github.com/mysteriumnetwork/node/logconfig"
 )
 
 // PackageLinuxAmd64 builds and stores linux amd64 package
 func PackageLinuxAmd64() error {
 	logconfig.Bootstrap()
-	if err := packageStandalone("build/myst/myst_linux_amd64", "linux", "amd64"); err != nil {
+	if err := packageStandalone("build/myst/myst_linux_amd64", "linux", "amd64", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageLinuxArm builds and stores linux arm package
 func PackageLinuxArm() error {
 	logconfig.Bootstrap()
-	if err := packageStandalone("build/myst/myst_linux_arm", "linux", "arm"); err != nil {
+	if err := packageStandalone("build/myst/myst_linux_arm", "linux", "arm", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
+}
+
+// PackageLinuxArmv6l builds and stores linux armv6 package
+func PackageLinuxArmv6l() error {
+	logconfig.Bootstrap()
+	extraEnv := map[string]string{
+		"GOARM": "6",
+	}
+	if err := packageStandalone("build/myst/myst_linux_armv6l", "linux", "arm", extraEnv); err != nil {
+		return err
+	}
+	return nil
 }
 
 // PackageLinuxDebianAmd64 builds and stores debian amd64 package
 func PackageLinuxDebianAmd64() error {
 	logconfig.Bootstrap()
-	if err := goGet("github.com/debber/debber-v0.3/cmd/debber"); err != nil {
+	if err := goInstall("github.com/debber/debber-v0.3/cmd/debber@latest"); err != nil {
 		return err
 	}
 	envi := map[string]string{
@@ -69,13 +81,13 @@ func PackageLinuxDebianAmd64() error {
 	if err := packageDebian("build/myst/myst", "amd64"); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
-// PackageLinuxDebianArm builds and stores debian arm package
+// PackageLinuxDebianArm builds and stores debian armv7l+ package
 func PackageLinuxDebianArm() error {
 	logconfig.Bootstrap()
-	if err := goGet("github.com/debber/debber-v0.3/cmd/debber"); err != nil {
+	if err := goInstall("github.com/debber/debber-v0.3/cmd/debber@latest"); err != nil {
 		return err
 	}
 	envi := map[string]string{
@@ -88,13 +100,33 @@ func PackageLinuxDebianArm() error {
 	if err := packageDebian("build/myst/myst", "armhf"); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
+}
+
+// PackageLinuxDebianArmv6l builds and stores debian armv6l package
+func PackageLinuxDebianArmv6l() error {
+	logconfig.Bootstrap()
+	if err := goInstall("github.com/debber/debber-v0.3/cmd/debber@latest"); err != nil {
+		return err
+	}
+	envi := map[string]string{
+		"GOOS":   "linux",
+		"GOARCH": "arm",
+		"GOARM":  "6",
+	}
+	if err := sh.RunWith(envi, "bin/build"); err != nil {
+		return err
+	}
+	if err := packageDebian("build/myst/myst", "armv6l"); err != nil {
+		return err
+	}
+	return nil
 }
 
 // PackageLinuxDebianArm64 builds and stores debian arm64 package
 func PackageLinuxDebianArm64() error {
 	logconfig.Bootstrap()
-	if err := goGet("github.com/debber/debber-v0.3/cmd/debber"); err != nil {
+	if err := goInstall("github.com/debber/debber-v0.3/cmd/debber@latest"); err != nil {
 		return err
 	}
 	envi := map[string]string{
@@ -107,34 +139,34 @@ func PackageLinuxDebianArm64() error {
 	if err := packageDebian("build/myst/myst", "arm64"); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageMacOSAmd64 builds and stores macOS amd64 package
 func PackageMacOSAmd64() error {
 	logconfig.Bootstrap()
-	if err := packageStandalone("build/myst/myst_darwin_amd64", "darwin", "amd64"); err != nil {
+	if err := packageStandalone("build/myst/myst_darwin_amd64", "darwin", "amd64", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageMacOSArm64 builds and stores macOS arm64 package
 func PackageMacOSArm64() error {
 	logconfig.Bootstrap()
-	if err := packageStandalone("build/myst/myst_darwin_arm64", "darwin", "arm64"); err != nil {
+	if err := packageStandalone("build/myst/myst_darwin_arm64", "darwin", "arm64", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageWindowsAmd64 builds and stores Windows amd64 package
 func PackageWindowsAmd64() error {
 	logconfig.Bootstrap()
-	if err := packageStandalone("build/myst/myst_windows_amd64.exe", "windows", "amd64"); err != nil {
+	if err := packageStandalone("build/myst/myst_windows_amd64.exe", "windows", "amd64", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageAndroid builds and stores Android package
@@ -146,17 +178,8 @@ func PackageAndroid() error {
 	})
 	logconfig.Bootstrap()
 
-	if err := sh.RunV("bin/package_android", "amd64"); err != nil {
+	if err := sh.RunV("bin/package_android_docker", "consumer"); err != nil {
 		return err
-	}
-
-	// Artifacts created by xgo (docker) on CI environment are owned by root.
-	// Chown package folder so we can create a POM (see below) in it.
-	if _, isCI := os.LookupEnv("CI"); isCI {
-		err := shell.NewCmd("sudo chown -R gitlab-runner:gitlab-runner build/package").Run()
-		if err != nil {
-			return err
-		}
 	}
 
 	err := env.EnsureEnvVars(env.BuildVersion)
@@ -171,7 +194,7 @@ func PackageAndroid() error {
 	buildVersion := env.Str(env.BuildVersion)
 	log.Info().Msgf("Package Android SDK version: %s", buildVersion)
 
-	pomFileOut, err := os.Create("build/package/mvn.pom")
+	pomFileOut, err := os.Create(fmt.Sprintf("build/package/mobile-node-%s.pom", buildVersion))
 	if err != nil {
 		return err
 	}
@@ -186,7 +209,50 @@ func PackageAndroid() error {
 		return err
 	}
 
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
+}
+
+// PackageAndroidProvider builds and stores Android Provider package
+func PackageAndroidProvider() error {
+	job.Precondition(func() bool {
+		pr, _ := env.IsPR()
+		fullBuild, _ := env.IsFullBuild()
+		return !pr || fullBuild
+	})
+	logconfig.Bootstrap()
+
+	if err := sh.RunV("bin/package_android_docker", "provider"); err != nil {
+		return err
+	}
+
+	err := env.EnsureEnvVars(env.BuildVersion)
+	if err != nil {
+		return err
+	}
+	pomTemplate, err := template.ParseFiles("bin/package/android_provider/mvn.pom")
+	if err != nil {
+		return err
+	}
+
+	buildVersion := env.Str(env.BuildVersion)
+	log.Info().Msgf("Package Android Provider SDK version: %s", buildVersion)
+
+	pomFileOut, err := os.Create(fmt.Sprintf("build/package/provider-mobile-node-%s.pom", buildVersion))
+	if err != nil {
+		return err
+	}
+	defer pomFileOut.Close()
+
+	err = pomTemplate.Execute(pomFileOut, struct {
+		BuildVersion string
+	}{
+		BuildVersion: buildVersion,
+	})
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func binFmtSupport() error {
@@ -197,13 +263,21 @@ func makeCacheRef(cacheRepo string) string {
 	return cacheRepo + ":build-cache"
 }
 
-func buildDockerImage(dockerfile string, buildArgs map[string]string, cacheRepo string, tags []string, push bool) error {
+func buildDockerImage(dockerfile string, buildArgs map[string]string, cacheRepo string, tags []string, push bool, platforms []string) error {
 	mg.Deps(binFmtSupport)
+
+	if platforms == nil {
+		platforms = []string{
+			"linux/amd64",
+			"linux/arm64",
+			"linux/arm",
+		}
+	}
 
 	args := []string{
 		"docker", "buildx", "build",
 		"--file", dockerfile,
-		"--platform", "linux/amd64,linux/arm64,linux/arm",
+		"--platform", strings.Join(platforms, ","),
 		"--output", fmt.Sprintf("type=image,push=%v", push),
 	}
 	for buildArgKey, buildArgValue := range buildArgs {
@@ -237,6 +311,7 @@ func BuildMystAlpineImage(tags []string, push bool) error {
 		"mysteriumnetwork/myst",
 		tags,
 		push,
+		nil,
 	)
 }
 
@@ -246,9 +321,12 @@ func BuildMystDocumentationImage(tags []string, push bool) error {
 	return buildDockerImage(
 		path.Join("bin", "docs_docker", "Dockerfile"),
 		nil,
-		"mysteriumnetwork/documentation",
+		"", // The image is one file on top of Redoc, so a build cache saves nothing.
 		tags,
 		push,
+		[]string{
+			"linux/amd64",
+		},
 	)
 }
 
@@ -261,28 +339,20 @@ func PackageDockerAlpine() error {
 // PackageDockerSwaggerRedoc builds and stores docker swagger redoc image
 func PackageDockerSwaggerRedoc() error {
 	logconfig.Bootstrap()
-
-	err := BuildMystDocumentationImage([]string{"tequilapi"}, false)
-	if err != nil {
-		return err
-	}
-
-	return env.IfRelease(func() error {
-		return storage.UploadSingleArtifact("tequilapi/docs/swagger.json")
-	})
+	return BuildMystDocumentationImage([]string{"tequilapi"}, false)
 }
 
-func goGet(pkg string) error {
-	return sh.RunWith(map[string]string{"GO111MODULE": "off"}, "go", "get", "-u", pkg)
+func goInstall(pkg string) error {
+	return sh.Run("go", "install", pkg)
 }
 
-func packageStandalone(binaryPath, os, arch string) error {
+func packageStandalone(binaryPath, os, arch string, extraEnvs map[string]string) error {
 	log.Info().Msgf("Packaging %s %s %s", binaryPath, os, arch)
 	var err error
 	if os == "linux" {
 		filename := path.Base(binaryPath)
 		binaryPath = path.Join("build", filename, filename)
-		err = buildBinaryFor(path.Join("cmd", "mysterium_node", "mysterium_node.go"), filename, os, arch, true)
+		err = buildBinaryFor(path.Join("cmd", "mysterium_node", "mysterium_node.go"), filename, os, arch, extraEnvs, true)
 	} else {
 		err = buildCrossBinary(os, arch)
 	}
@@ -290,7 +360,7 @@ func packageStandalone(binaryPath, os, arch string) error {
 		return err
 	}
 
-	err = buildBinaryFor(path.Join("cmd", "supervisor", "supervisor.go"), "myst_supervisor", os, arch, true)
+	err = buildBinaryFor(path.Join("cmd", "supervisor", "supervisor.go"), "myst_supervisor", os, arch, extraEnvs, true)
 	if err != nil {
 		return err
 	}
@@ -305,8 +375,32 @@ func packageDebian(binaryPath, arch string) error {
 	if err := env.EnsureEnvVars(env.BuildVersion); err != nil {
 		return err
 	}
+	updaterPath := path.Join("build", "myst", "myst-updater")
+	if _, err := os.Stat(updaterPath); errors.Is(err, os.ErrNotExist) {
+		goArch := arch
+		extraEnvs := map[string]string{}
+		switch arch {
+		case "armhf":
+			goArch = "arm"
+		case "armv6l":
+			goArch = "arm"
+			extraEnvs["GOARM"] = "6"
+		}
+
+		if err := buildBinaryFor(path.Join("cmd", "myst_updater", "main.go"), "myst_updater", "linux", goArch, extraEnvs, true); err != nil {
+			return err
+		}
+		updaterPath = path.Join("build", "myst_updater", "myst_updater")
+	} else if err != nil {
+		return err
+	}
 	envs := map[string]string{
-		"BINARY": binaryPath,
+		"BINARY":         binaryPath,
+		"UPDATER_BINARY": updaterPath,
+	}
+
+	if gopath, _ := sh.Output("go", "env", "GOPATH"); gopath != "" {
+		envs["PATH"] = fmt.Sprintf("%s:%s/bin", os.Getenv("PATH"), gopath)
 	}
 
 	if err := deb.TermsTemplateFile("bin/package/installation/templates"); err != nil {

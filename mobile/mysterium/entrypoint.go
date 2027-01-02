@@ -26,16 +26,13 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
-
-	"github.com/rs/zerolog"
-
-	paymentClient "github.com/mysteriumnetwork/payments/client"
-	"github.com/mysteriumnetwork/payments/crypto"
 
 	"github.com/mysteriumnetwork/node/cmd"
 	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/consumer/entertainment"
+	"github.com/mysteriumnetwork/node/consumer/migration"
 	"github.com/mysteriumnetwork/node/core/connection"
 	"github.com/mysteriumnetwork/node/core/connection/connectionstate"
 	"github.com/mysteriumnetwork/node/core/discovery/proposal"
@@ -43,6 +40,8 @@ import (
 	"github.com/mysteriumnetwork/node/core/location"
 	"github.com/mysteriumnetwork/node/core/node"
 	"github.com/mysteriumnetwork/node/core/quality"
+	"github.com/mysteriumnetwork/node/core/service"
+	"github.com/mysteriumnetwork/node/core/service/servicestate"
 	"github.com/mysteriumnetwork/node/core/state"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/feedback"
@@ -59,10 +58,17 @@ import (
 	wireguard_connection "github.com/mysteriumnetwork/node/services/wireguard/connection"
 	"github.com/mysteriumnetwork/node/session/pingpong"
 	"github.com/mysteriumnetwork/node/session/pingpong/event"
+	pingpongEvent "github.com/mysteriumnetwork/node/session/pingpong/event"
+	paymentClient "github.com/mysteriumnetwork/payments/client"
+	"github.com/mysteriumnetwork/payments/crypto"
+	"github.com/mysteriumnetwork/payments/units"
+
+	"github.com/rs/zerolog"
 )
 
 // MobileNode represents node object tuned for mobile device.
 type MobileNode struct {
+	providerMu                sync.Mutex
 	shutdown                  func() error
 	node                      *cmd.Node
 	stateKeeper               *state.Keeper
@@ -90,14 +96,20 @@ type MobileNode struct {
 	entertainmentEstimator    *entertainment.Estimator
 	residentCountry           *identity.ResidentCountry
 	filterPresetStorage       *proposal.FilterPresetStorage
+	hermesMigrator            *migration.HermesMigrator
+	servicesManager           *service.Manager
+	earningsProvider          earningsProvider
+}
+
+type earningsProvider interface {
+	GetEarningsDetailed(chainID int64, id identity.Identity) *pingpongEvent.EarningsDetailed
 }
 
 // MobileNodeOptions contains common mobile node options.
 type MobileNodeOptions struct {
-	Mainnet                        bool
-	Localnet                       bool
+	Network                        string
 	KeepConnectedOnFail            bool
-	MysteriumAPIAddress            string
+	DiscoveryAddress               string
 	BrokerAddresses                []string
 	EtherClientRPCL1               []string
 	EtherClientRPCL2               []string
@@ -117,6 +129,10 @@ type MobileNodeOptions struct {
 	HermesSCAddress                string
 	ChannelImplementationSCAddress string
 	CacheTTLSeconds                int
+	ObserverAddress                string
+	IsProvider                     bool
+	TequilapiSecured               bool
+	UIFeaturesEnabled              string
 }
 
 // ConsumerPaymentConfig defines consumer side payment configuration
@@ -127,29 +143,57 @@ type ConsumerPaymentConfig struct {
 
 // DefaultNodeOptions returns default options.
 func DefaultNodeOptions() *MobileNodeOptions {
-	return &MobileNodeOptions{
-		Mainnet:                        true,
-		KeepConnectedOnFail:            true,
-		MysteriumAPIAddress:            metadata.MainnetDefinition.MysteriumAPIAddress,
-		BrokerAddresses:                metadata.MainnetDefinition.BrokerAddresses,
-		EtherClientRPCL1:               metadata.MainnetDefinition.Chain1.EtherClientRPC,
-		EtherClientRPCL2:               metadata.MainnetDefinition.Chain2.EtherClientRPC,
-		FeedbackURL:                    "https://feedback.mysterium.network",
-		QualityOracleURL:               "https://quality.mysterium.network/api/v3",
-		IPDetectorURL:                  "https://location.mysterium.network/api/v1/location",
-		LocationDetectorURL:            "https://location.mysterium.network/api/v1/location",
-		TransactorEndpointAddress:      metadata.MainnetDefinition.TransactorAddress,
-		AffiliatorEndpointAddress:      metadata.MainnetDefinition.AffiliatorAddress,
-		ActiveChainID:                  metadata.MainnetDefinition.DefaultChainID,
-		Chain1ID:                       metadata.MainnetDefinition.Chain1.ChainID,
-		Chain2ID:                       metadata.MainnetDefinition.Chain2.ChainID,
-		PilvytisAddress:                metadata.MainnetDefinition.PilvytisAddress,
-		MystSCAddress:                  metadata.MainnetDefinition.Chain2.MystAddress,
-		RegistrySCAddress:              metadata.MainnetDefinition.Chain2.RegistryAddress,
-		HermesSCAddress:                metadata.MainnetDefinition.Chain2.HermesID,
-		ChannelImplementationSCAddress: metadata.MainnetDefinition.Chain2.ChannelImplAddress,
-		CacheTTLSeconds:                5,
+	return DefaultNodeOptionsByNetwork(string(config.Mainnet))
+}
+
+// DefaultNodeOptionsByNetwork returns default options by network.
+func DefaultNodeOptionsByNetwork(network string) *MobileNodeOptions {
+	options := &MobileNodeOptions{
+		KeepConnectedOnFail: true,
+		FeedbackURL:         "https://feedback.mysterium.network",
+		QualityOracleURL:    "https://quality.mysterium.network/api/v3",
+		IPDetectorURL:       "https://location.mysterium.network/api/v1/location",
+		LocationDetectorURL: "https://location.mysterium.network/api/v1/location",
+		CacheTTLSeconds:     5,
 	}
+
+	bcNetwork, err := config.ParseBlockchainNetwork(network)
+	if err != nil {
+		bcNetwork = config.Mainnet
+	}
+
+	switch bcNetwork {
+	case config.Mainnet:
+		options.Network = string(config.Mainnet)
+		options = setDefinitionOptions(options, metadata.MainnetDefinition)
+	case config.Testnet:
+		options.Network = string(config.Testnet)
+		options = setDefinitionOptions(options, metadata.TestnetDefinition)
+	case config.Localnet:
+		options.Network = string(config.Localnet)
+		options = setDefinitionOptions(options, metadata.LocalnetDefinition)
+	}
+
+	return options
+}
+
+func setDefinitionOptions(options *MobileNodeOptions, definition metadata.NetworkDefinition) *MobileNodeOptions {
+	options.DiscoveryAddress = definition.DiscoveryAddress
+	options.BrokerAddresses = definition.BrokerAddresses
+	options.EtherClientRPCL1 = definition.Chain1.EtherClientRPC
+	options.EtherClientRPCL2 = definition.Chain2.EtherClientRPC
+	options.TransactorEndpointAddress = definition.TransactorAddress
+	options.AffiliatorEndpointAddress = definition.AffiliatorAddress
+	options.ActiveChainID = definition.DefaultChainID
+	options.Chain1ID = definition.Chain1.ChainID
+	options.Chain2ID = definition.Chain2.ChainID
+	options.PilvytisAddress = definition.PilvytisAddress
+	options.MystSCAddress = definition.Chain2.MystAddress
+	options.RegistrySCAddress = definition.Chain2.RegistryAddress
+	options.HermesSCAddress = definition.Chain2.HermesID
+	options.ChannelImplementationSCAddress = definition.Chain2.ChannelImplAddress
+	options.ObserverAddress = definition.ObserverAddress
+	return options
 }
 
 // NewNode function creates new Node.
@@ -161,6 +205,7 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 	}
 
 	dataDir := filepath.Join(appPath, ".mysterium")
+	config.Current.SetDefault(config.FlagDataDir.Name, dataDir)
 	currentDir := appPath
 	if err := loadUserConfig(dataDir); err != nil {
 		return nil, err
@@ -169,22 +214,51 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 	config.Current.SetDefault(config.FlagChainID.Name, options.ActiveChainID)
 	config.Current.SetDefault(config.FlagKeepConnectedOnFail.Name, options.KeepConnectedOnFail)
 	config.Current.SetDefault(config.FlagAutoReconnect.Name, "true")
+	config.Current.SetDefault(config.FlagPriceDropDisconnect.Name, config.FlagPriceDropDisconnect.Value)
+	config.Current.SetDefault(config.FlagPriceDropDisconnectPercent.Name, config.FlagPriceDropDisconnectPercent.Value)
+	config.Current.SetDefault(config.FlagPriceDropDisconnectInterval.Name, config.FlagPriceDropDisconnectInterval.Value)
 	config.Current.SetDefault(config.FlagDefaultCurrency.Name, metadata.DefaultNetwork.DefaultCurrency)
 	config.Current.SetDefault(config.FlagSTUNservers.Name, []string{"stun.l.google.com:19302", "stun1.l.google.com:19302", "stun2.l.google.com:19302"})
 	config.Current.SetDefault(config.FlagUDPListenPorts.Name, "10000:60000")
+	config.Current.SetDefault(config.FlagStatsReportInterval.Name, time.Second)
+	config.Current.SetDefault(config.FlagUIFeatures.Name, options.UIFeaturesEnabled)
+	config.Current.SetDefault(config.FlagActiveServices.Name, "scraping")
+
+	if options.IsProvider {
+		config.Current.SetDefault(config.FlagUserspace.Name, "true")
+		config.Current.SetDefault(config.FlagAgreedTermsConditions.Name, "true")
+		config.Current.SetDefault(config.FlagDiscoveryPingInterval.Name, "3m")
+		config.Current.SetDefault(config.FlagDiscoveryFetchInterval.Name, "3m")
+		config.Current.SetDefault(config.FlagAccessPolicyFetchInterval.Name, "10m")
+		config.Current.SetDefault(config.FlagAccessPolicyFetchingEnabled.Name, "false")
+		config.Current.SetDefault(config.FlagPaymentsZeroStakeUnsettledAmount.Name, "5.0")
+		config.Current.SetDefault(config.FlagShaperBandwidth.Name, "6250")
+
+		config.Current.SetDefault(config.FlagPaymentsProviderInvoiceFrequency.Name, config.FlagPaymentsProviderInvoiceFrequency.Value)
+		config.Current.SetDefault(config.FlagPaymentsLimitProviderInvoiceFrequency.Name, config.FlagPaymentsLimitProviderInvoiceFrequency.Value)
+		config.Current.SetDefault(config.FlagPaymentsUnpaidInvoiceValue.Name, config.FlagPaymentsUnpaidInvoiceValue.Value)
+		config.Current.SetDefault(config.FlagPaymentsLimitUnpaidInvoiceValue.Name, config.FlagPaymentsLimitUnpaidInvoiceValue.Value)
+		config.Current.SetDefault(config.FlagChain1KnownHermeses.Name, config.FlagChain1KnownHermeses.Value)
+		config.Current.SetDefault(config.FlagChain2KnownHermeses.Name, config.FlagChain2KnownHermeses.Value)
+		config.Current.SetDefault(config.FlagDNSListenPort.Name, config.FlagDNSListenPort.Value)
+
+		config.Current.SetDefault(config.FlagUIFeatures.Name, "android_mobile_node,android_sso_deeplink,disableUpdateNotifications")
+	}
+
+	bcNetwork, err := config.ParseBlockchainNetwork(options.Network)
+	if err != nil {
+		return nil, fmt.Errorf("invalid bc network: %w", err)
+	}
+	config.Current.SetDefaultsByNetwork(bcNetwork)
 
 	network := node.OptionsNetwork{
-		Mainnet:             options.Mainnet,
-		Localnet:            options.Localnet,
-		MysteriumAPIAddress: options.MysteriumAPIAddress,
-		BrokerAddresses:     options.BrokerAddresses,
-		EtherClientRPCL1:    options.EtherClientRPCL1,
-		EtherClientRPCL2:    options.EtherClientRPCL2,
-		ChainID:             options.ActiveChainID,
+		Network:          bcNetwork,
+		DiscoveryAddress: options.DiscoveryAddress,
+		BrokerAddresses:  options.BrokerAddresses,
+		EtherClientRPCL1: options.EtherClientRPCL1,
+		EtherClientRPCL2: options.EtherClientRPCL2,
+		ChainID:          options.ActiveChainID,
 		DNSMap: map[string][]string{
-			"location.mysterium.network": {"51.158.129.204"},
-			"quality.mysterium.network":  {"51.158.129.204"},
-			"feedback.mysterium.network": {"116.203.17.150"},
 			"api.ipify.org": {
 				"54.204.14.42", "54.225.153.147", "54.235.83.248", "54.243.161.145",
 				"23.21.109.69", "23.21.126.66",
@@ -193,6 +267,9 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 			},
 		},
 	}
+	if options.IsProvider {
+		network.DNSMap["badupnp.benjojo.co.uk"] = []string{"104.22.70.70", "104.22.71.70", "172.67.25.154"}
+	}
 	logOptions := logconfig.LogOptions{
 		LogLevel: zerolog.DebugLevel,
 		LogHTTP:  false,
@@ -200,6 +277,7 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 	}
 
 	nodeOptions := node.Options{
+		Mobile:     true,
 		LogOptions: logOptions,
 		Directories: node.OptionsDirectory{
 			Data:     dataDir,
@@ -208,13 +286,9 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 			Runtime:  currentDir,
 		},
 
-		TequilapiEnabled:        false,
 		SwarmDialerDNSHeadstart: time.Millisecond * 1500,
 		Keystore: node.OptionsKeystore{
 			UseLightweight: true,
-		},
-		UI: node.OptionsUI{
-			UIEnabled: false,
 		},
 		FeedbackURL:    options.FeedbackURL,
 		OptionsNetwork: network,
@@ -224,7 +298,7 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 		},
 		Discovery: node.OptionsDiscovery{
 			Types:        []node.DiscoveryType{node.DiscoveryTypeAPI},
-			Address:      network.MysteriumAPIAddress,
+			Address:      network.DiscoveryAddress,
 			FetchEnabled: false,
 			DHT: node.OptionsDHT{
 				Address:        "0.0.0.0",
@@ -241,13 +315,12 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 		Transactor: node.OptionsTransactor{
 			TransactorEndpointAddress:       options.TransactorEndpointAddress,
 			ProviderMaxRegistrationAttempts: 10,
-			ProviderRegistrationRetryDelay:  time.Minute * 3,
+			TransactorFeesValidTime:         time.Second * 30,
 		},
 		Affiliator: node.OptionsAffiliator{AffiliatorEndpointAddress: options.AffiliatorEndpointAddress},
 		Payments: node.OptionsPayments{
 			MaxAllowedPaymentPercentile:    1500,
 			BCTimeout:                      time.Second * 30,
-			HermesPromiseSettlingThreshold: 0.1,
 			SettlementTimeout:              time.Hour * 2,
 			HermesStatusRecheckInterval:    time.Hour * 2,
 			BalanceFastPollInterval:        time.Second * 30,
@@ -272,11 +345,55 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 				ChainID:            options.Chain2ID,
 			},
 		},
+
 		Consumer:        true,
 		PilvytisAddress: options.PilvytisAddress,
+		ObserverAddress: options.ObserverAddress,
+		SSE: node.OptionsSSE{
+			Enabled: true,
+		},
+	}
+	if options.IsProvider {
+		nodeOptions.Discovery.FetchEnabled = true
+		nodeOptions.Discovery.PingInterval = config.GetDuration(config.FlagDiscoveryPingInterval)
+		nodeOptions.Discovery.FetchInterval = config.GetDuration(config.FlagDiscoveryFetchInterval)
+		nodeOptions.Payments = node.OptionsPayments{
+			MaxAllowedPaymentPercentile:    3000,
+			BCTimeout:                      time.Second * 30,
+			SettlementTimeout:              time.Minute * 3,
+			SettlementRecheckInterval:      time.Second * 30,
+			HermesPromiseSettlingThreshold: 0.01,
+			MaxFeeSettlingThreshold:        0.05,
+			ConsumerDataLeewayMegabytes:    0x14,
+			MinAutoSettleAmount:            5,
+			MaxUnSettledAmount:             20,
+			HermesStatusRecheckInterval:    time.Hour * 2,
+			BalanceFastPollInterval:        time.Second * 30 * 2,
+			BalanceFastPollTimeout:         time.Minute * 3 * 3,
+			BalanceLongPollInterval:        time.Hour * 1,
+			RegistryTransactorPollInterval: time.Second * 20,
+			RegistryTransactorPollTimeout:  time.Minute * 20,
+			ProviderInvoiceFrequency:       config.GetDuration(config.FlagPaymentsProviderInvoiceFrequency),
+			ProviderLimitInvoiceFrequency:  config.GetDuration(config.FlagPaymentsLimitProviderInvoiceFrequency),
+			MaxUnpaidInvoiceValue:          config.GetBigInt(config.FlagPaymentsUnpaidInvoiceValue),
+			LimitUnpaidInvoiceValue:        config.GetBigInt(config.FlagPaymentsLimitUnpaidInvoiceValue),
+		}
+		nodeOptions.Payments.LimitUnpaidInvoiceValue = config.GetBigInt(config.FlagPaymentsLimitUnpaidInvoiceValue)
+		nodeOptions.Chains.Chain1.KnownHermeses = config.GetStringSlice(config.FlagChain1KnownHermeses)
+		nodeOptions.Chains.Chain1.KnownHermeses = config.GetStringSlice(config.FlagChain2KnownHermeses)
+		nodeOptions.Consumer = false
+		nodeOptions.TequilapiEnabled = options.TequilapiSecured
+		nodeOptions.TequilapiPort = 4050
+		nodeOptions.TequilapiAddress = "127.0.0.1"
+		nodeOptions.TequilapiSecured = options.TequilapiSecured
+		nodeOptions.UI = node.OptionsUI{
+			UIEnabled:     true,
+			UIBindAddress: "127.0.0.1",
+			UIPort:        4449,
+		}
 	}
 
-	err := di.Bootstrap(nodeOptions)
+	err = di.Bootstrap(nodeOptions)
 	if err != nil {
 		return nil, fmt.Errorf("could not bootstrap dependencies: %w", err)
 	}
@@ -294,6 +411,7 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 		eventBus:                  di.EventBus,
 		connectionRegistry:        di.ConnectionRegistry,
 		feedbackReporter:          di.Reporter,
+		affiliator:                di.Affiliator,
 		transactor:                di.Transactor,
 		identityRegistry:          di.IdentityRegistry,
 		consumerBalanceTracker:    di.ConsumerBalanceTracker,
@@ -304,18 +422,21 @@ func NewNode(appPath string, options *MobileNodeOptions) (*MobileNode, error) {
 			di.NATProber,
 			time.Duration(options.CacheTTLSeconds)*time.Second,
 		),
-		pilvytis:            di.PilvytisAPI,
-		pilvytisOrderIssuer: di.PilvytisOrderIssuer,
-		startTime:           time.Now(),
-		chainID:             nodeOptions.OptionsNetwork.ChainID,
-		sessionStorage:      di.SessionStorage,
-		identityMover:       di.IdentityMover,
-		entertainmentEstimator: entertainment.NewEstimator(
-			config.FlagPaymentPriceGiB.Value,
-			config.FlagPaymentPriceHour.Value,
-		),
-		residentCountry:     di.ResidentCountry,
-		filterPresetStorage: di.FilterPresetStorage,
+		pilvytis:               di.PilvytisAPI,
+		pilvytisOrderIssuer:    di.PilvytisOrderIssuer,
+		startTime:              time.Now(),
+		chainID:                nodeOptions.OptionsNetwork.ChainID,
+		sessionStorage:         di.SessionStorage,
+		identityMover:          di.IdentityMover,
+		entertainmentEstimator: entertainment.NewMarketEstimator(di.PricingHelper),
+		residentCountry:        di.ResidentCountry,
+		filterPresetStorage:    di.FilterPresetStorage,
+		hermesMigrator:         di.HermesMigrator,
+		earningsProvider:       di.HermesChannelRepository,
+	}
+
+	if options.IsProvider {
+		mobileNode.servicesManager = di.ServicesManager
 	}
 
 	return mobileNode, nil
@@ -413,8 +534,9 @@ type StatisticsChangeCallback interface {
 func (mb *MobileNode) RegisterStatisticsChangeCallback(cb StatisticsChangeCallback) {
 	_ = mb.eventBus.SubscribeAsync(connectionstate.AppTopicConnectionStatistics, func(e connectionstate.AppEventConnectionStatistics) {
 		var tokensSpent float64
-		if mb.stateKeeper.GetState().Connection.Invoice.AgreementTotal != nil {
-			tokensSpent = crypto.BigMystToFloat(mb.stateKeeper.GetState().Connection.Invoice.AgreementTotal)
+		agreementTotal := mb.stateKeeper.GetConnection("").Invoice.AgreementTotal
+		if agreementTotal != nil {
+			tokensSpent = units.BigIntWeiToFloatEth(agreementTotal)
 		}
 
 		cb.OnChange(int64(e.SessionInfo.Duration().Seconds()), int64(e.Stats.BytesReceived), int64(e.Stats.BytesSent), tokensSpent)
@@ -426,11 +548,24 @@ type ConnectionStatusChangeCallback interface {
 	OnChange(status string)
 }
 
+// ServiceStatusChangeCallback represents status callback.
+type ServiceStatusChangeCallback interface {
+	OnChange(service string, status string)
+}
+
 // RegisterConnectionStatusChangeCallback registers callback which is called on active connection
 // status change.
 func (mb *MobileNode) RegisterConnectionStatusChangeCallback(cb ConnectionStatusChangeCallback) {
 	_ = mb.eventBus.SubscribeAsync(connectionstate.AppTopicConnectionState, func(e connectionstate.AppEventConnectionState) {
 		cb.OnChange(string(e.State))
+	})
+}
+
+// RegisterServiceStatusChangeCallback registers callback which is called on active connection
+// status change.
+func (mb *MobileNode) RegisterServiceStatusChangeCallback(cb ServiceStatusChangeCallback) {
+	_ = mb.eventBus.SubscribeAsync(servicestate.AppTopicServiceStatus, func(e servicestate.AppEventServiceStatus) {
+		cb.OnChange(e.Type, e.Status)
 	})
 }
 
@@ -587,6 +722,14 @@ func (mb *MobileNode) GetBalance(req *GetBalanceRequest) (*GetBalanceResponse, e
 	return &GetBalanceResponse{Balance: b}, nil
 }
 
+// GetUnsettledEarnings returns unsettled earnings.
+func (mb *MobileNode) GetUnsettledEarnings(req *GetBalanceRequest) (*GetBalanceResponse, error) {
+	earnings := mb.earningsProvider.GetEarningsDetailed(mb.chainID, identity.FromAddress(req.IdentityAddress))
+	u := crypto.BigMystToFloat(earnings.Total.UnsettledBalance)
+
+	return &GetBalanceResponse{Balance: u}, nil
+}
+
 // ForceBalanceUpdate force updates balance and returns the updated balance.
 func (mb *MobileNode) ForceBalanceUpdate(req *GetBalanceRequest) *GetBalanceResponse {
 	return &GetBalanceResponse{
@@ -602,18 +745,16 @@ type SendFeedbackRequest struct {
 
 // SendFeedback sends user feedback via feedback reported.
 func (mb *MobileNode) SendFeedback(req *SendFeedbackRequest) error {
-	report := feedback.UserReport{
+	report := feedback.BugReport{
 		Email:       req.Email,
 		Description: req.Description,
 	}
 
-	result, err := mb.feedbackReporter.NewIssue(report)
+	_, apierr, err := mb.feedbackReporter.NewIssue(report)
 	if err != nil {
 		return fmt.Errorf("could not create user report: %w", err)
-	}
-
-	if !result.Success {
-		return errors.New("user report sent but got error response")
+	} else if apierr != nil {
+		return fmt.Errorf("could not create user report: %w", apierr)
 	}
 
 	return nil

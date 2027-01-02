@@ -26,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/accounts/keystore"
@@ -37,6 +39,7 @@ import (
 
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/requests"
+	"github.com/mysteriumnetwork/node/services/monitoring"
 	"github.com/mysteriumnetwork/node/session/pingpong"
 	tequilapi_client "github.com/mysteriumnetwork/node/tequilapi/client"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
@@ -49,11 +52,11 @@ var (
 	providerID                  = "0xd1a23227bd5ad77f36ba62badcb78a410a1db6c5"
 	providerPassphrase          = "localprovider"
 	chainID               int64 = 80001
-	hermesID                    = "0x676b9a084aC11CEeF680AF6FFbE99b24106F47e7"
-	hermes2ID                   = "0x66D0a6DD6c1120B0e11513A4bA439f6eaed0E0Ed"
-	mystAddress                 = "0x4D1d104AbD4F4351a0c51bE1e9CA0750BbCa1665"
-	registryAddress             = "0x241F6e1d0bb17f45767dc60a6bd3d21cdb543a0c"
-	channelImplementation       = "0xAA9C4E723609Cb913430143fbc86D3CBe7ADCa21"
+	hermesID                    = "0xd68defb97d0765741f8ecf179df2f9564e1466a3"
+	hermes2ID                   = "0xfd63dc49c7163d82d6f0a4c23ff13216d702ce50"
+	mystAddress                 = "0xaa9c4e723609cb913430143fbc86d3cbe7adca21"
+	registryAddress             = "0x427c2bad22335710aec5e477f3e3adcd313a9bcb"
+	channelImplementation       = "0x599d43715df3070f83355d9d90ae62c159e62a75"
 	addressForTopups            = "0xa29fb77b25181df094908b027821a7492ca4245b"
 	tenthThou                   = float64(1) / float64(10000)
 )
@@ -62,11 +65,10 @@ var (
 	ethClient        *ethclient.Client
 	ethClientL2      *ethclient.Client
 	ethSignerBuilder func(client *ethclient.Client) func(address common.Address, tx *types.Transaction) (*types.Transaction, error)
-	transactorMongo  *Mongo
 )
 
 var (
-	providerChannelAddress      = "0xa57b6Eb01f6883f59B41d525b603A1012B5879f9"
+	providerChannelAddress      = "0xa2305c7214045100B6EF5Df8f8FEc5C57F42051A"
 	balanceAfterRegistration, _ = big.NewInt(0).SetString("7000000000000000000", 10)
 	registrationFee, _          = big.NewInt(0).SetString("100000000000000000", 10)
 )
@@ -123,7 +125,6 @@ var consumersToTest = []*consumer{
 
 func TestConsumerConnectsToProvider(t *testing.T) {
 	initEthClient(t)
-	initTransactorMongo(t)
 
 	tequilapiProvider := newTequilapiProvider()
 	t.Run("Provider has a registered identity", func(t *testing.T) {
@@ -190,11 +191,20 @@ func TestConsumerConnectsToProvider(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, balanceAfterRegistration, providerStatus.Balance)
 
-		// settle hermes 1
+		// try to settle hermes 1
 		hermeses := []common.Address{
 			common.HexToAddress(hermesID),
-			common.HexToAddress(hermes2ID),
 		}
+		err = tequilapiProvider.Settle(identity.FromAddress(providerID), hermeses, false)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "is set as beneficiary, skip settling")
+
+		hermeses = append(hermeses, common.HexToAddress(hermes2ID))
+		beneficiary := "0x1234aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa123412"
+		err = tequilapiProvider.SetBeneficiaryAsync(providerID, beneficiary)
+		assert.NoError(t, err)
+
+		// settle hermes 1 and 2 (should settle with beneficiary)
 		err = tequilapiProvider.Settle(identity.FromAddress(providerID), hermeses, true)
 		assert.NoError(t, err)
 
@@ -229,7 +239,7 @@ func TestConsumerConnectsToProvider(t *testing.T) {
 
 		feeSum := big.NewInt(0).Add(big.NewInt(0).Add(fees.Settlement, hermesFee), fees.Settlement)
 		expected := new(big.Int).Sub(totalEarnings, feeSum)
-		balance, err := caller.BalanceOf(&bind.CallOpts{}, common.HexToAddress(providerChannelAddress))
+		balance, err := caller.BalanceOf(&bind.CallOpts{}, common.HexToAddress(beneficiary))
 		assert.NoError(t, err)
 
 		diff := getDiffFloat(balance, expected)
@@ -267,6 +277,11 @@ func TestConsumerConnectsToProvider(t *testing.T) {
 
 		for _, service := range services {
 			err := tequilapiProvider.ServiceStop(service.ID)
+			if service.Type == monitoring.ServiceType {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), "monitoring service cannot be stopped")
+				continue
+			}
 			assert.NoError(t, err)
 		}
 	})
@@ -275,7 +290,7 @@ func TestConsumerConnectsToProvider(t *testing.T) {
 		req := contract.ServiceStartRequest{
 			ProviderID:     providerID,
 			Type:           "noop",
-			AccessPolicies: contract.ServiceAccessPolicies{IDs: []string{"mysterium"}},
+			AccessPolicies: &contract.ServiceAccessPolicies{IDs: []string{"mysterium"}},
 		}
 
 		_, err := tequilapiProvider.ServiceStart(req)
@@ -308,9 +323,6 @@ func TestConsumerConnectsToProvider(t *testing.T) {
 			err = c.tequila().Unlock(id.Address, "")
 			assert.NoError(t, err)
 
-			err = transactorMongo.InsertRegistrationBounty(common.HexToAddress(id.Address))
-			assert.NoError(t, err)
-
 			status, err := c.tequila().IdentityRegistrationStatus(id.Address)
 			assert.NoError(t, err)
 			assert.Equal(t, "Unregistered", status.Status)
@@ -332,9 +344,6 @@ func TestConsumerConnectsToProvider(t *testing.T) {
 			assert.NoError(t, err)
 
 			err = c.tequila().Unlock(id.Address, "")
-			assert.NoError(t, err)
-
-			err = transactorMongo.InsertRegistrationBounty(common.HexToAddress(id.Address))
 			assert.NoError(t, err)
 
 			status, err := c.tequila().IdentityRegistrationStatus(id.Address)
@@ -360,7 +369,7 @@ func recheckBalancesWithHermes(t *testing.T, consumerID string, consumerSpending
 	var lastHermes *big.Int
 	assert.Eventually(t, func() bool {
 		hermesCaller := pingpong.NewHermesCaller(requests.NewHTTPClient("0.0.0.0", time.Second), hermesURL)
-		hermesData, err := hermesCaller.GetConsumerData(chainID, consumerID)
+		hermesData, err := hermesCaller.GetConsumerData(chainID, consumerID, -1)
 		assert.NoError(t, err)
 		promised := hermesData.LatestPromise.Amount
 		lastHermes = promised
@@ -404,12 +413,6 @@ func identityCreateFlow(t *testing.T, tequilapi *tequilapi_client.Client, idPass
 	log.Info().Msg("Created new identity: " + id.Address)
 
 	return id.Address
-}
-
-func initTransactorMongo(t *testing.T) {
-	tm, err := NewMongo()
-	assert.NoError(t, err)
-	transactorMongo = tm
 }
 
 func initEthClient(t *testing.T) {
@@ -468,7 +471,7 @@ func providerRegistrationFlow(t *testing.T, tequilapi *tequilapi_client.Client, 
 
 	assert.Eventually(t, func() bool {
 		idStatus, _ := tequilapi.Identity(id)
-		return "Registered" == idStatus.RegistrationStatus
+		return idStatus.RegistrationStatus == "Registered"
 	}, time.Second*30, time.Millisecond*500)
 
 	// once we're registered, check some other information
@@ -488,7 +491,6 @@ func providerRegistrationFlow(t *testing.T, tequilapi *tequilapi_client.Client, 
 
 func topUpConsumer(t *testing.T, id string, hermesID common.Address, registrationFee *big.Int) {
 	// TODO: once free registration is a thing of the past, remove this return
-	return
 
 	// chid, err := crypto.GenerateChannelAddress(id, hermesID.Hex(), registryAddress, channelImplementation)
 	// assert.NoError(t, err)
@@ -546,9 +548,8 @@ func consumerConnectFlow(t *testing.T, tequilapi *tequilapi_client.Client, consu
 	assert.NoError(t, err)
 	assert.Equal(t, "NotConnected", connectionStatus.Status)
 
-	nonVpnIP, err := tequilapi.ConnectionIP()
+	_, err = tequilapi.ConnectionIP()
 	assert.NoError(t, err)
-	log.Info().Msg("Original consumer IP: " + nonVpnIP.IP)
 
 	err = waitForCondition(func() (bool, error) {
 		status, err := tequilapi.ConnectionStatus(0)
@@ -568,15 +569,14 @@ func consumerConnectFlow(t *testing.T, tequilapi *tequilapi_client.Client, consu
 	})
 	assert.NoError(t, err)
 
-	vpnIP, err := tequilapi.ConnectionIP()
+	_, err = tequilapi.ConnectionIP()
 	assert.NoError(t, err)
-	log.Info().Msg("Changed consumer IP: " + vpnIP.IP)
 
 	// sessions history should be created after connect
 	sessionsDTO, err := tequilapi.SessionsByServiceType(serviceType)
 	assert.NoError(t, err)
 
-	assert.True(t, len(sessionsDTO.Items) >= 1)
+	require.True(t, len(sessionsDTO.Items) >= 1)
 	se := sessionsDTO.Items[0]
 	assert.Equal(t, "e2e-land", se.ProviderCountry)
 	assert.Equal(t, serviceType, se.ServiceType)

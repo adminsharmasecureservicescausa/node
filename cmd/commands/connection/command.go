@@ -25,8 +25,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/mysteriumnetwork/terms/terms-go"
-
 	"github.com/urfave/cli/v2"
 
 	"github.com/mysteriumnetwork/node/cmd/commands/cli/clio"
@@ -39,6 +37,7 @@ import (
 	"github.com/mysteriumnetwork/node/money"
 	tequilapi_client "github.com/mysteriumnetwork/node/tequilapi/client"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
+	"github.com/mysteriumnetwork/terms/terms-go"
 )
 
 // CommandName is the name of this command
@@ -48,6 +47,12 @@ var (
 	flagProxyPort = cli.IntFlag{
 		Name:  "proxy",
 		Usage: "Proxy port",
+	}
+
+	flagServiceType = cli.StringFlag{
+		Name:  "service-type",
+		Usage: "Service type to connect to.",
+		Value: serviceWireguard,
 	}
 
 	flagCountry = cli.StringFlag{
@@ -62,7 +67,7 @@ var (
 
 	flagSortType = cli.StringFlag{
 		Name:  "sort",
-		Usage: "Proposal sorting type. One of: quality, bandwidth, latency or price",
+		Usage: "Proposal sorting type. One of: quality, bandwidth, latency, uptime or price",
 		Value: "quality",
 	}
 
@@ -115,7 +120,7 @@ func NewCommand() *cli.Command {
 				Name:      "up",
 				ArgsUsage: "[ProviderIdentityAddress]",
 				Usage:     "Create a new connection",
-				Flags:     []cli.Flag{&config.FlagAgreedTermsConditions, &flagCountry, &flagLocationType, &flagSortType, &flagIncludeFailed, &flagProxyPort},
+				Flags:     []cli.Flag{&config.FlagAgreedTermsConditions, &flagCountry, &flagLocationType, &flagSortType, &flagIncludeFailed, &flagProxyPort, &flagServiceType},
 				Action: func(ctx *cli.Context) error {
 					cmd.up(ctx)
 					return nil
@@ -156,7 +161,7 @@ func (c *command) proposals(ctx *cli.Context) {
 		return
 	}
 
-	proposals, err := c.tequilapi.ProposalsByLocationAndService(serviceWireguard, locationType, locationCountry)
+	proposals, err := c.tequilapi.ProposalsByLocationAndService(ctx.String(flagServiceType.Name), locationType, locationCountry)
 	if err != nil {
 		clio.Warn("Failed to fetch proposal list")
 		return
@@ -292,9 +297,9 @@ func (c *command) up(ctx *cli.Context) {
 		IncludeMonitoringFailed: ctx.Bool(flagIncludeFailed.Name),
 	}
 
-	_, err = c.tequilapi.SmartConnectionCreate(id.Address, hermesID, serviceWireguard, filter, connectOptions)
+	_, err = c.tequilapi.SmartConnectionCreate(id.Address, hermesID, ctx.String(flagServiceType.Name), filter, connectOptions)
 	if err != nil {
-		clio.Error("Failed to create a new connection", err)
+		clio.Error("Failed to create a new connection: ", err)
 		return
 	}
 
@@ -320,12 +325,12 @@ func (c *command) info(ctx *cli.Context) {
 		inf.set(infSessionID, status.SessionID)
 	}
 
-	ip, err := c.tequilapi.ConnectionIP()
+	ip, err := c.tequilapi.ProxyIP(ctx.Int(flagProxyPort.Name))
 	if err == nil {
 		inf.set(infIP, ip.IP)
 	}
 
-	location, err := c.tequilapi.ConnectionLocation()
+	location, err := c.tequilapi.ProxyLocation(ctx.Int(flagProxyPort.Name))
 	if err == nil {
 		inf.set(infLocation, fmt.Sprintf("%s, %s (%s - %s)", location.City, location.Country, location.IPType, location.ISP))
 	}
@@ -335,7 +340,7 @@ func (c *command) info(ctx *cli.Context) {
 		return
 	}
 
-	statistics, err := c.tequilapi.ConnectionStatistics()
+	statistics, err := c.tequilapi.ConnectionStatistics(status.SessionID)
 	if err == nil {
 		inf.set(infDuration, fmt.Sprint(time.Duration(statistics.Duration)*time.Second))
 		inf.set(infTransferred, fmt.Sprintf("%s/%s", datasize.FromBytes(statistics.BytesReceived), datasize.FromBytes(statistics.BytesSent)))

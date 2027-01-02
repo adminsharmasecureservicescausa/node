@@ -30,6 +30,7 @@ import (
 	"github.com/mysteriumnetwork/node/core/connection"
 	"github.com/mysteriumnetwork/node/core/connection/connectionstate"
 	"github.com/mysteriumnetwork/node/core/ip"
+	"github.com/mysteriumnetwork/node/p2p"
 	wg "github.com/mysteriumnetwork/node/services/wireguard"
 	"github.com/mysteriumnetwork/node/services/wireguard/wgcfg"
 )
@@ -47,6 +48,7 @@ func TestConnectionStartStop(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, connectionstate.Connecting, <-conn.State())
 	assert.Equal(t, connectionstate.Connected, <-conn.State())
+	assert.Equal(t, "127.0.0.1", conn.ProviderTunnelIP())
 	stats, err := conn.Statistics()
 	assert.NoError(t, err)
 	assert.EqualValues(t, 10, stats.BytesSent)
@@ -119,7 +121,7 @@ func newServiceConfig() wg.ServiceConfig {
 			DNSIPs    string
 		}{
 			IPAddress: net.IPNet{
-				IP:   net.IPv4(127, 0, 0, 1),
+				IP:   net.IPv4(127, 0, 0, 2),
 				Mask: net.IPv4Mask(255, 255, 255, 128),
 			},
 			DNSIPs: "128.0.0.1",
@@ -129,7 +131,7 @@ func newServiceConfig() wg.ServiceConfig {
 
 type mockWireGuardDevice struct{}
 
-func (m mockWireGuardDevice) Start(_ string, _ wg.ServiceConfig, _ *net.UDPConn, _ connection.DNSOption) error {
+func (m mockWireGuardDevice) Start(_ string, _ wg.ServiceConfig, _ p2p.ServiceConn, _ connection.DNSOption) error {
 	return nil
 }
 

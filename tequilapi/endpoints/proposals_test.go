@@ -26,13 +26,12 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/mysteriumnetwork/node/core/location/locationstate"
-
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/net/context"
 
 	"github.com/mysteriumnetwork/node/core/discovery/proposal"
+	"github.com/mysteriumnetwork/node/core/location/locationstate"
 	"github.com/mysteriumnetwork/node/market"
 	"github.com/mysteriumnetwork/node/mocks"
 	"github.com/mysteriumnetwork/node/nat"
@@ -80,18 +79,21 @@ func (m *mockNATProber) Probe(_ context.Context) (nat.NATType, error) {
 
 var mockedNATProber = &mockNATProber{"none", nil}
 
-type mockResolver struct {
-}
+type mockResolver struct{}
 
 func (r *mockResolver) DetectLocation() (locationstate.Location, error) {
 	return locationstate.Location{}, nil
+}
+
+func (r *mockResolver) DetectProxyLocation(_ int) (locationstate.Location, error) {
+	return r.DetectLocation()
 }
 
 type mockPricer struct {
 	priceToReturn market.Price
 }
 
-func (mpip *mockPricer) GetCurrentPrice(nodeType string, country string) (market.Price, error) {
+func (mpip *mockPricer) GetCurrentPrice(nodeType string, country string, serviceType string) (market.Price, error) {
 	return mpip.priceToReturn, nil
 }
 
@@ -125,7 +127,7 @@ func TestProposalsEndpointListByNodeId(t *testing.T) {
             "proposals": [
                 {
                     "format": "service-proposal/v3",
-                    "compatibility": 2,
+                    "compatibility": 3,
                     "provider_id": "0xProviderId",
                     "service_type": "testprotocol",
                     "location": {
@@ -136,7 +138,8 @@ func TestProposalsEndpointListByNodeId(t *testing.T) {
                     "quality": {
                       "quality": 2.0,
                       "latency": 50,
-                      "bandwidth": 10
+                      "bandwidth": 10,
+                      "uptime": 20
                     },
 					"price": {
 					  "currency": "MYST",
@@ -162,6 +165,7 @@ func TestProposalsEndpointListByNodeId(t *testing.T) {
 	assert.EqualValues(t, &proposal.Filter{
 		ProviderID:         "0xProviderId",
 		ExcludeUnsupported: true,
+		CompatibilityMin:   2,
 	}, repository.recordedFilter)
 }
 
@@ -195,7 +199,7 @@ func TestProposalsEndpointAcceptsAccessPolicyParams(t *testing.T) {
             "proposals": [
                 {
                     "format": "service-proposal/v3",
-                    "compatibility": 2,
+                    "compatibility": 3,
                     "provider_id": "0xProviderId",
                     "service_type": "testprotocol",
                     "location": {
@@ -206,7 +210,8 @@ func TestProposalsEndpointAcceptsAccessPolicyParams(t *testing.T) {
                     "quality": {
                       "quality": 2.0,
                       "latency": 50,
-                      "bandwidth": 10
+                      "bandwidth": 10,
+                      "uptime": 20
                     },
 					"price": {
 					  "currency": "MYST",
@@ -233,6 +238,7 @@ func TestProposalsEndpointAcceptsAccessPolicyParams(t *testing.T) {
 			AccessPolicy:       "accessPolicy",
 			AccessPolicySource: "accessPolicySource",
 			ExcludeUnsupported: true,
+			CompatibilityMin:   2,
 		},
 		repository.recordedFilter,
 	)
@@ -276,6 +282,7 @@ func TestCurrentPrices(t *testing.T) {
 		t,
 		`
 				{
+				  "service_type": "wireguard",
 				  "price_per_hour": 123000000000000000,
 				  "price_per_hour_tokens": {
 					"wei": "123000000000000000",
@@ -328,7 +335,7 @@ func TestProposalsEndpointFilterByPresetID(t *testing.T) {
             "proposals": [
                 {
                     "format": "service-proposal/v3",
-                    "compatibility": 2,
+                    "compatibility": 3,
                     "provider_id": "0xProviderId",
                     "service_type": "testprotocol",
                     "location": {
@@ -339,7 +346,8 @@ func TestProposalsEndpointFilterByPresetID(t *testing.T) {
                     "quality": {
                       "quality": 2.0,
                       "latency": 50,
-                      "bandwidth": 10
+                      "bandwidth": 10,
+                      "uptime": 20
                     },
 					"price": {
 					  "currency": "MYST",
@@ -359,7 +367,7 @@ func TestProposalsEndpointFilterByPresetID(t *testing.T) {
                 },
                 {
                     "format": "service-proposal/v3",
-                    "compatibility": 2,
+                    "compatibility": 3,
                     "provider_id": "other_provider",
                     "service_type": "testprotocol",
                     "location": {
@@ -370,7 +378,8 @@ func TestProposalsEndpointFilterByPresetID(t *testing.T) {
                     "quality": {
                       "quality": 2.0,
                       "latency": 50,
-                      "bandwidth": 10
+                      "bandwidth": 10,
+                      "uptime": 20
                     },
 					"price": {
 					  "currency": "MYST",

@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/keystore"
@@ -31,12 +32,9 @@ import (
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
 
-	paymentClient "github.com/mysteriumnetwork/payments/client"
-	psort "github.com/mysteriumnetwork/payments/client/sort"
-
 	"github.com/mysteriumnetwork/node/communication/nats"
 	"github.com/mysteriumnetwork/node/config"
-	"github.com/mysteriumnetwork/node/consumer/bandwidth"
+	"github.com/mysteriumnetwork/node/consumer/migration"
 	consumer_session "github.com/mysteriumnetwork/node/consumer/session"
 	"github.com/mysteriumnetwork/node/core/auth"
 	"github.com/mysteriumnetwork/node/core/beneficiary"
@@ -46,10 +44,11 @@ import (
 	"github.com/mysteriumnetwork/node/core/discovery/proposal"
 	"github.com/mysteriumnetwork/node/core/ip"
 	"github.com/mysteriumnetwork/node/core/location"
+	"github.com/mysteriumnetwork/node/core/monitoring"
 	"github.com/mysteriumnetwork/node/core/node"
 	nodevent "github.com/mysteriumnetwork/node/core/node/event"
-	"github.com/mysteriumnetwork/node/core/payout"
 	"github.com/mysteriumnetwork/node/core/policy"
+	"github.com/mysteriumnetwork/node/core/policy/localcopy"
 	"github.com/mysteriumnetwork/node/core/port"
 	"github.com/mysteriumnetwork/node/core/quality"
 	"github.com/mysteriumnetwork/node/core/service"
@@ -57,6 +56,7 @@ import (
 	"github.com/mysteriumnetwork/node/core/storage/boltdb"
 	"github.com/mysteriumnetwork/node/core/storage/boltdb/migrations/history"
 	"github.com/mysteriumnetwork/node/core/storage/boltdb/migrator"
+	"github.com/mysteriumnetwork/node/dns"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/feedback"
 	"github.com/mysteriumnetwork/node/firewall"
@@ -72,7 +72,6 @@ import (
 	"github.com/mysteriumnetwork/node/nat/event"
 	"github.com/mysteriumnetwork/node/nat/mapping"
 	"github.com/mysteriumnetwork/node/nat/upnp"
-	"github.com/mysteriumnetwork/node/observer"
 	"github.com/mysteriumnetwork/node/p2p"
 	"github.com/mysteriumnetwork/node/pilvytis"
 	"github.com/mysteriumnetwork/node/requests"
@@ -80,12 +79,17 @@ import (
 	"github.com/mysteriumnetwork/node/router"
 	service_noop "github.com/mysteriumnetwork/node/services/noop"
 	service_openvpn "github.com/mysteriumnetwork/node/services/openvpn"
+	"github.com/mysteriumnetwork/node/services/wireguard/endpoint"
 	"github.com/mysteriumnetwork/node/session/connectivity"
 	"github.com/mysteriumnetwork/node/session/pingpong"
 	"github.com/mysteriumnetwork/node/sleep"
 	"github.com/mysteriumnetwork/node/tequilapi"
+	"github.com/mysteriumnetwork/node/tequilapi/sso"
 	"github.com/mysteriumnetwork/node/ui/versionmanager"
 	"github.com/mysteriumnetwork/node/utils/netutil"
+	paymentClient "github.com/mysteriumnetwork/payments/client"
+	psort "github.com/mysteriumnetwork/payments/client/sort"
+	"github.com/mysteriumnetwork/payments/observer"
 )
 
 // UIServer represents our web server
@@ -98,6 +102,9 @@ type UIServer interface {
 // Dependencies is DI container for top level components which is reused in several places
 type Dependencies struct {
 	Node *Node
+
+	shutdownOnce sync.Once
+	shutdownErr  error
 
 	HTTPTransport *http.Transport
 	HTTPClient    *requests.HTTPClient
@@ -125,6 +132,7 @@ type Dependencies struct {
 	IdentityRegistry registry.IdentityRegistry
 	IdentitySelector identity_selector.Handler
 	IdentityMover    *identity.Mover
+	FreeRegistrar    *registry.FreeRegistrar
 
 	DiscoveryFactory    service.DiscoveryFactory
 	ProposalRepository  *discovery.PricedServiceProposalRepository
@@ -136,7 +144,10 @@ type Dependencies struct {
 	IPResolver       ip.Resolver
 	LocationResolver *location.Cache
 
-	PolicyOracle *policy.Oracle
+	dnsProxy *dns.Proxy
+
+	PolicyOracle   *localcopy.Oracle
+	PolicyProvider policy.Provider
 
 	SessionStorage                   *consumer_session.Storage
 	SessionConnectivityStatusStorage connectivity.StatusStorage
@@ -151,6 +162,8 @@ type Dependencies struct {
 	ServiceSessions *service.SessionPool
 	ServiceFirewall firewall.IncomingTrafficFirewall
 
+	WireguardClientFactory *endpoint.WgClientFactory
+
 	PortPool   *port.Pool
 	PortMapper mapping.PortMapper
 
@@ -159,13 +172,13 @@ type Dependencies struct {
 	P2PDialer   p2p.Dialer
 	P2PListener p2p.Listener
 
-	Authenticator     *auth.Authenticator
-	JWTAuthenticator  *auth.JWTAuthenticator
-	UIServer          UIServer
-	Transactor        *registry.Transactor
-	Affiliator        *registry.Affiliator
-	BCHelper          *paymentClient.MultichainBlockchainClient
-	ProviderRegistrar *registry.ProviderRegistrar
+	Authenticator    *auth.Authenticator
+	JWTAuthenticator *auth.JWTAuthenticator
+	UIServer         UIServer
+	Transactor       *registry.Transactor
+	Affiliator       *registry.Affiliator
+	BCHelper         *paymentClient.MultichainBlockchainClient
+	SSOMystnodes     *sso.Mystnodes
 
 	LogCollector *logconfig.Collector
 	Reporter     *feedback.Reporter
@@ -185,6 +198,7 @@ type Dependencies struct {
 	SettlementHistoryStorage *pingpong.SettlementHistoryStorage
 	AddressProvider          *paymentClient.MultiChainAddressProvider
 	HermesStatusChecker      *pingpong.HermesStatusChecker
+	HermesMigrator           *migration.HermesMigrator
 
 	MMN *mmn.MMN
 
@@ -196,9 +210,10 @@ type Dependencies struct {
 
 	ResidentCountry *identity.ResidentCountry
 
-	PayoutAddressStorage *payout.AddressStorage
-	NodeStatusTracker    *node.MonitoringStatusTracker
-	uiVersionConfig      versionmanager.NodeUIVersionConfig
+	BeneficiaryAddressStorage beneficiary.BeneficiaryStorage
+	NodeStatusTracker         *monitoring.StatusTracker
+	NodeStatsTracker          *node.StatsTracker
+	uiVersionConfig           versionmanager.NodeUIVersionConfig
 }
 
 // Bootstrap initiates all container dependencies
@@ -288,13 +303,14 @@ func (di *Dependencies) Bootstrap(nodeOptions node.Options) error {
 	if err = di.handleConnStateChange(); err != nil {
 		return err
 	}
+	if err := di.subscribeNATStatusForPublicIP(); err != nil {
+		return err
+	}
 	if err := di.Node.Start(); err != nil {
 		return err
 	}
 
 	config.Current.EnableEventPublishing(di.EventBus)
-
-	di.handleNATStatusForPublicIP()
 
 	log.Info().Msg("Mysterium node started!")
 	return nil
@@ -374,7 +390,11 @@ func (di *Dependencies) bootstrapStateKeeper(options node.Options) error {
 	}
 
 	di.StateKeeper = state.NewKeeper(deps, state.DefaultDebounceDuration)
-	return di.StateKeeper.Subscribe(di.EventBus)
+	if options.SSE.Enabled {
+		return di.StateKeeper.Subscribe(di.EventBus)
+	}
+
+	return nil
 }
 
 func (di *Dependencies) registerOpenvpnConnection(nodeOptions node.Options) {
@@ -397,8 +417,14 @@ func (di *Dependencies) registerNoopConnection() {
 	di.ConnectionRegistry.Register(service_noop.ServiceType, service_noop.NewConnection)
 }
 
-// Shutdown stops container
-func (di *Dependencies) Shutdown() (err error) {
+// Shutdown stops container. A stop request calls it, and the command calls it again before
+// the process exits: the cleanup runs once, and every call returns after it finished.
+func (di *Dependencies) Shutdown() error {
+	di.shutdownOnce.Do(func() { di.shutdownErr = di.shutdown() })
+	return di.shutdownErr
+}
+
+func (di *Dependencies) shutdown() (err error) {
 	var errs []error
 	defer func() {
 		for i := range errs {
@@ -414,6 +440,10 @@ func (di *Dependencies) Shutdown() (err error) {
 		if err := di.Node.Kill(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+
+	if di.ConsumerBalanceTracker != nil {
+		di.ConsumerBalanceTracker.Stop()
 	}
 
 	if di.ServicesManager != nil {
@@ -492,9 +522,10 @@ func (di *Dependencies) bootstrapStorage(path string) error {
 
 	invoiceStorage := pingpong.NewInvoiceStorage(di.Storage)
 	di.ProviderInvoiceStorage = pingpong.NewProviderInvoiceStorage(invoiceStorage)
-	di.ConsumerTotalsStorage = pingpong.NewConsumerTotalsStorage(di.Storage, di.EventBus)
+	di.ConsumerTotalsStorage = pingpong.NewConsumerTotalsStorage(di.EventBus)
 	di.HermesPromiseStorage = pingpong.NewHermesPromiseStorage(di.Storage)
 	di.SessionStorage = consumer_session.NewSessionStorage(di.Storage)
+	di.SessionStorage.StartRetention(config.GetDuration(config.FlagSessionHistoryRetention), time.Hour)
 	di.SettlementHistoryStorage = pingpong.NewSettlementHistoryStorage(di.Storage)
 	return di.SessionStorage.Subscribe(di.EventBus)
 }
@@ -514,16 +545,6 @@ func (di *Dependencies) getHermesURL(nodeOptions node.Options) (string, error) {
 }
 
 func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequilaListener net.Listener) error {
-	// Consumer current session bandwidth
-	bandwidthTracker := bandwidth.NewTracker(di.EventBus)
-	if err := bandwidthTracker.Subscribe(di.EventBus); err != nil {
-		return err
-	}
-
-	if err := di.bootstrapProviderRegistrar(nodeOptions); err != nil {
-		return err
-	}
-
 	di.ConsumerBalanceTracker = pingpong.NewConsumerBalanceTracker(
 		di.EventBus,
 		di.BCHelper,
@@ -532,6 +553,7 @@ func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequil
 		di.Transactor,
 		di.IdentityRegistry,
 		di.AddressProvider,
+		di.BCHelper,
 		pingpong.ConsumerBalanceTrackerConfig{
 			FastSync: pingpong.PollConfig{
 				Interval: nodeOptions.Payments.BalanceFastPollInterval,
@@ -548,8 +570,8 @@ func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequil
 		return errors.Wrap(err, "could not subscribe consumer balance tracker to relevant events")
 	}
 
-	di.PayoutAddressStorage = payout.NewAddressStorage(di.Storage)
 	di.bootstrapBeneficiaryProvider(nodeOptions)
+	di.BeneficiaryAddressStorage = beneficiary.NewAddressStorage(di.Storage, di.BeneficiaryProvider, di.EventBus)
 
 	di.HermesPromiseHandler = pingpong.NewHermesPromiseHandler(pingpong.HermesPromiseHandlerDeps{
 		HermesPromiseStorage: di.HermesPromiseStorage,
@@ -561,6 +583,7 @@ func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequil
 		Encryption:      di.Keystore,
 		EventBus:        di.EventBus,
 		Signer:          di.SignerFactory,
+		Chains:          []int64{nodeOptions.Chains.Chain1.ChainID, nodeOptions.Chains.Chain2.ChainID},
 	})
 
 	if err := di.HermesPromiseHandler.Subscribe(di.EventBus); err != nil {
@@ -572,6 +595,16 @@ func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequil
 	}
 
 	di.bootstrapBeneficiarySaver(nodeOptions)
+
+	connectionConfig := connection.DefaultConfig()
+	connectionConfig.PriceDrop = connection.PriceDropConfig{
+		Enabled:       config.GetBool(config.FlagPriceDropDisconnect),
+		Percent:       config.GetFloat64(config.FlagPriceDropDisconnectPercent),
+		CheckInterval: config.GetDuration(config.FlagPriceDropDisconnectInterval),
+	}
+	if err := connectionConfig.PriceDrop.Validate(); err != nil {
+		return fmt.Errorf("invalid price drop disconnect configuration: %w", err)
+	}
 
 	di.ConnectionRegistry = connection.NewRegistry()
 	di.MultiConnectionManager = connection.NewMultiConnectionManager(func() connection.Manager {
@@ -588,8 +621,8 @@ func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequil
 			di.EventBus,
 			di.IPResolver,
 			di.LocationResolver,
-			connection.DefaultConfig(),
-			connection.DefaultStatsReportInterval,
+			connectionConfig,
+			config.GetDuration(config.FlagStatsReportInterval),
 			connection.NewValidator(
 				di.ConsumerBalanceTracker,
 				di.IdentityManager,
@@ -597,6 +630,7 @@ func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequil
 			di.P2PDialer,
 			di.allowTrustedDomainBypassTunnel,
 			di.disallowTrustedDomainBypassTunnel,
+			di.PricingHelper,
 		)
 	})
 
@@ -615,17 +649,30 @@ func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequil
 
 	di.bootstrapPilvytis(nodeOptions)
 
-	sessionProviderFunc := func(providerID string) (results []node.Session) {
-		for _, session := range di.QualityClient.ProviderSessions(providerID) {
-			results = append(results, node.Session{ProviderID: session.ProposalID.ProviderID, MonitoringFailed: session.MonitoringFailed, ServiceType: session.ProposalID.ServiceType})
-		}
-		return results
-	}
+	di.NodeStatusTracker = monitoring.NewStatusTracker(
+		di.IdentityManager,
+		di.QualityClient,
+	)
 
-	di.NodeStatusTracker = node.NewMonitoringStatusTracker(
-		sessionProviderFunc,
+	di.NodeStatsTracker = node.NewNodeStatsTracker(
+		di.QualityClient.ProviderStatuses,
+		di.QualityClient.ProviderSessionsList,
+		di.QualityClient.ProviderTransferredData,
+		di.QualityClient.ProviderSessionsCount,
+		di.QualityClient.ProviderConsumersCount,
+		di.QualityClient.ProviderEarningsSeries,
+		di.QualityClient.ProviderSessionsSeries,
+		di.QualityClient.ProviderTransferredDataSeries,
+		di.QualityClient.ProviderActivityStats,
+		di.QualityClient.ProviderQuality,
+		di.QualityClient.ProviderServiceEarnings,
 		di.IdentityManager,
 	)
+
+	di.HermesMigrator = di.bootstrapHermesMigrator()
+	if err := di.HermesMigrator.Subscribe(di.EventBus); err != nil {
+		return fmt.Errorf("error during subscribe: %w", err)
+	}
 
 	tequilapiHTTPServer, err := di.bootstrapTequilapi(nodeOptions, tequilaListener)
 	if err != nil {
@@ -646,15 +693,17 @@ func (di *Dependencies) bootstrapNetworkComponents(options node.Options) (err er
 	network := metadata.DefaultNetwork
 
 	switch {
-	case optionsNetwork.Mainnet:
+	case optionsNetwork.Network.IsMainnet():
 		network = metadata.MainnetDefinition
-	case optionsNetwork.Localnet:
+	case optionsNetwork.Network.IsLocalnet():
 		network = metadata.LocalnetDefinition
+	case optionsNetwork.Network.IsTestnet():
+		network = metadata.TestnetDefinition
 	}
 
 	// override defined values one by one from options
-	if optionsNetwork.MysteriumAPIAddress != metadata.DefaultNetwork.MysteriumAPIAddress {
-		network.MysteriumAPIAddress = optionsNetwork.MysteriumAPIAddress
+	if optionsNetwork.DiscoveryAddress != metadata.DefaultNetwork.DiscoveryAddress {
+		network.DiscoveryAddress = optionsNetwork.DiscoveryAddress
 	}
 
 	if !reflect.DeepEqual(optionsNetwork.BrokerAddresses, metadata.DefaultNetwork.BrokerAddresses) {
@@ -683,7 +732,7 @@ func (di *Dependencies) bootstrapNetworkComponents(options node.Options) (err er
 	dialer.ResolveContext = resolver
 	di.HTTPTransport = requests.NewTransport(dialer.DialContext)
 	di.HTTPClient = requests.NewHTTPClientWithTransport(di.HTTPTransport, requests.DefaultTimeout)
-	di.MysteriumAPI = mysterium.NewClient(di.HTTPClient, network.MysteriumAPIAddress)
+	di.MysteriumAPI = mysterium.NewClient(di.HTTPClient, network.DiscoveryAddress)
 	di.PricingHelper = pingpong.NewPricer(di.MysteriumAPI)
 	err = di.PricingHelper.Subscribe(di.EventBus)
 	if err != nil {
@@ -765,7 +814,7 @@ func (di *Dependencies) bootstrapNetworkComponents(options node.Options) (err er
 	clients[options.Chains.Chain2.ChainID] = bcL2
 
 	di.BCHelper = paymentClient.NewMultichainBlockchainClient(clients)
-	di.ObserverAPI = observer.NewAPI(di.HTTPClient, options.ObserverAddress)
+	di.ObserverAPI = observer.NewAPI(options.ObserverAddress, time.Second*30)
 	di.bootstrapAddressProvider(options)
 	di.HermesURLGetter = pingpong.NewHermesURLGetter(di.BCHelper, di.AddressProvider, di.ObserverAPI)
 
@@ -780,6 +829,11 @@ func (di *Dependencies) bootstrapNetworkComponents(options node.Options) (err er
 	di.SignerFactory = func(id identity.Identity) identity.Signer {
 		return identity.NewSigner(di.Keystore, id)
 	}
+
+	if err := di.bootstrapSSOMystnodes(); err != nil {
+		return err
+	}
+
 	di.Transactor = registry.NewTransactor(
 		di.HTTPClient,
 		options.Transactor.TransactorEndpointAddress,
@@ -787,6 +841,7 @@ func (di *Dependencies) bootstrapNetworkComponents(options node.Options) (err er
 		di.SignerFactory,
 		di.EventBus,
 		di.BCHelper,
+		options.Transactor.TransactorFeesValidTime,
 	)
 	di.Affiliator = registry.NewAffiliator(di.HTTPClient, options.Affiliator.AffiliatorEndpointAddress)
 
@@ -795,12 +850,12 @@ func (di *Dependencies) bootstrapNetworkComponents(options node.Options) (err er
 		TransactorPollTimeout:  options.Payments.RegistryTransactorPollTimeout,
 	}
 
-	if di.IdentityRegistry, err = registry.NewIdentityRegistryContract(di.EtherClientL2, di.AddressProvider, registryStorage, di.EventBus, di.HermesCaller, di.Transactor, registryCfg); err != nil {
+	if di.IdentityRegistry, err = registry.NewIdentityRegistryContract(di.EtherClientL2, di.AddressProvider, registryStorage, di.EventBus, di.HermesCaller, di.Transactor, di.IdentitySelector, registryCfg); err != nil {
 		return err
 	}
 
 	allow := []string{
-		network.MysteriumAPIAddress,
+		network.DiscoveryAddress,
 		options.Transactor.TransactorEndpointAddress,
 		options.Affiliator.AffiliatorEndpointAddress,
 		hermesURL,
@@ -812,6 +867,9 @@ func (di *Dependencies) bootstrapNetworkComponents(options node.Options) (err er
 	if err := di.AllowURLAccess(allow...); err != nil {
 		return err
 	}
+
+	di.WireguardClientFactory = endpoint.NewWGClientFactory()
+
 	return di.IdentityRegistry.Subscribe(di.EventBus)
 }
 
@@ -844,6 +902,11 @@ func (di *Dependencies) bootstrapIdentityComponents(options node.Options) error 
 		di.Keystore,
 		di.EventBus,
 		di.SignerFactory)
+
+	di.FreeRegistrar = registry.NewFreeRegistrar(di.IdentitySelector, di.Transactor, di.IdentityRegistry, options.Transactor.TryFreeRegistration)
+	if err := di.FreeRegistrar.Subscribe(di.EventBus); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -853,7 +916,7 @@ func (di *Dependencies) bootstrapQualityComponents(options node.OptionsQuality) 
 	}
 
 	di.QualityClient = quality.NewMorqaClient(
-		requests.NewHTTPClientWithTransport(di.HTTPTransport, 10*time.Second),
+		requests.NewHTTPClientWithTransport(di.HTTPTransport, 60*time.Second),
 		options.Address,
 		di.SignerFactory,
 	)
@@ -921,7 +984,7 @@ func (di *Dependencies) bootstrapLocationComponents(options node.Options) (err e
 
 	di.LocationResolver = location.NewCache(resolver, di.EventBus, time.Minute*5)
 
-	if !config.GetBool(config.FlagProxyMode) {
+	if !config.GetBool(config.FlagProxyMode) && !config.GetBool(config.FlagDVPNMode) {
 		err = di.EventBus.SubscribeAsync(connectionstate.AppTopicConnectionState, di.LocationResolver.HandleConnectionEvent)
 		if err != nil {
 			return err
@@ -942,7 +1005,7 @@ func (di *Dependencies) bootstrapAuthenticator() error {
 		return err
 	}
 	di.Authenticator = auth.NewAuthenticator()
-	di.JWTAuthenticator = auth.NewJWTAuthenticator(key)
+	di.JWTAuthenticator = auth.NewJWTAuthenticator(key, di.Authenticator)
 
 	return nil
 }
@@ -1000,6 +1063,28 @@ func (di *Dependencies) bootstrapBeneficiarySaver(options node.Options) {
 	)
 }
 
+func (di *Dependencies) bootstrapHermesMigrator() *migration.HermesMigrator {
+	return migration.NewHermesMigrator(
+		di.Transactor,
+		di.AddressProvider,
+		di.HermesURLGetter,
+		func(hermesURL string) pingpong.HermesHTTPRequester {
+			return pingpong.NewHermesCaller(di.HTTPClient, hermesURL)
+		},
+		di.HermesPromiseSettler,
+		di.IdentityRegistry,
+		di.ConsumerBalanceTracker,
+		migration.NewStorage(di.Storage, di.AddressProvider),
+		di.BCHelper,
+	)
+}
+
+func (di *Dependencies) bootstrapSSOMystnodes() error {
+	s := sso.NewMystnodes(di.SignerFactory, di.HTTPClient)
+	di.SSOMystnodes = s
+	return s.Subscribe(di.EventBus)
+}
+
 func (di *Dependencies) handleConnStateChange() error {
 	if di.HTTPClient == nil {
 		return errors.New("HTTPClient is not initialized")
@@ -1007,7 +1092,7 @@ func (di *Dependencies) handleConnStateChange() error {
 
 	latestState := connectionstate.NotConnected
 	return di.EventBus.SubscribeAsync(connectionstate.AppTopicConnectionState, func(e connectionstate.AppEventConnectionState) {
-		if config.GetBool(config.FlagProxyMode) {
+		if config.GetBool(config.FlagProxyMode) || config.GetBool(config.FlagDVPNMode) {
 			return // Proxy mode doesn't establish system wide tunnels, no reconnect required.
 		}
 
@@ -1044,7 +1129,16 @@ func (di *Dependencies) handleConnStateChange() error {
 	})
 }
 
-func (di *Dependencies) handleNATStatusForPublicIP() {
+// subscribeNATStatusForPublicIP reports the "public_ip" NAT traversal status once an identity
+// is unlocked. The quality metric derived from this event is owned and signed by that identity,
+// so it must not be published before an identity is available.
+func (di *Dependencies) subscribeNATStatusForPublicIP() error {
+	return di.EventBus.SubscribeAsync(identity.AppTopicIdentityUnlock, func(e identity.AppEventIdentityUnlock) {
+		di.handleNATStatusForPublicIP(e.ID.Address)
+	})
+}
+
+func (di *Dependencies) handleNATStatusForPublicIP(id string) {
 	outIP, err := di.IPResolver.GetOutboundIP()
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to get outbound IP address")
@@ -1056,7 +1150,7 @@ func (di *Dependencies) handleNATStatusForPublicIP() {
 	}
 
 	if outIP == pubIP && pubIP != "" {
-		di.EventBus.Publish(event.AppTopicTraversal, event.BuildSuccessfulEvent("", "public_ip"))
+		di.EventBus.Publish(event.AppTopicTraversal, event.BuildSuccessfulEvent(id, "public_ip"))
 	}
 }
 
@@ -1099,7 +1193,7 @@ func getUDPListenPorts() (port.Range, error) {
 }
 
 func (di *Dependencies) allowTrustedDomainBypassTunnel() {
-	allow := []string{di.NetworkDefinition.MysteriumAPIAddress}
+	allow := []string{di.NetworkDefinition.DiscoveryAddress}
 	allow = append(allow, di.NetworkDefinition.BrokerAddresses...)
 
 	if err := router.ExcludeURL(allow...); err != nil {
@@ -1108,7 +1202,7 @@ func (di *Dependencies) allowTrustedDomainBypassTunnel() {
 }
 
 func (di *Dependencies) disallowTrustedDomainBypassTunnel() {
-	allow := []string{di.NetworkDefinition.MysteriumAPIAddress}
+	allow := []string{di.NetworkDefinition.DiscoveryAddress}
 	allow = append(allow, di.NetworkDefinition.BrokerAddresses...)
 
 	if err := router.RemoveExcludedURL(allow...); err != nil {

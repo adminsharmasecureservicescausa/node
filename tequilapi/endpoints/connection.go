@@ -19,15 +19,16 @@ package endpoints
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/gin-gonic/gin"
-	"github.com/mysteriumnetwork/go-rest/apierror"
 	"github.com/rs/zerolog/log"
 
+	"github.com/mysteriumnetwork/go-rest/apierror"
 	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/core/connection"
 	"github.com/mysteriumnetwork/node/core/discovery/proposal"
@@ -80,20 +81,34 @@ func NewConnectionEndpoint(manager connection.MultiManager, stateProvider stateP
 
 // Status returns status of connection
 // swagger:operation GET /connection Connection connectionStatus
-// ---
-// summary: Returns connection status
-// description: Returns status of current connection
-// responses:
-//   200:
-//     description: Status
-//     schema:
-//       "$ref": "#/definitions/ConnectionInfoDTO"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Returns connection status
+//	description: Returns status of current connection
+//	responses:
+//	  200:
+//	    description: Status
+//	    schema:
+//	      "$ref": "#/definitions/ConnectionInfoDTO"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ce *ConnectionEndpoint) Status(c *gin.Context) {
-	n, _ := strconv.Atoi(c.Query("id"))
+	n := 0
+	id := c.Query("id")
+	if len(id) > 0 {
+		var err error
+		n, err = strconv.Atoi(id)
+		if err != nil {
+			c.Error(apierror.ParseFailed())
+			return
+		}
+	}
 	status := ce.manager.Status(n)
 	statusResponse := contract.NewConnectionInfoDTO(status)
 	utils.WriteAsJSON(statusResponse, c.Writer)
@@ -101,32 +116,33 @@ func (ce *ConnectionEndpoint) Status(c *gin.Context) {
 
 // Create starts new connection
 // swagger:operation PUT /connection Connection connectionCreate
-// ---
-// summary: Starts new connection
-// description: Consumer opens connection to provider
-// parameters:
-//   - in: body
-//     name: body
-//     description: Parameters in body (consumer_id, provider_id, service_type) required for creating new connection
-//     schema:
-//       $ref: "#/definitions/ConnectionCreateRequestDTO"
-// responses:
-//   201:
-//     description: Connection started
-//     schema:
-//       "$ref": "#/definitions/ConnectionInfoDTO"
-//   400:
-//     description: Failed to parse or request validation failed
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   422:
-//     description: Unable to process the request at this point
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Starts new connection
+//	description: Consumer opens connection to provider
+//	parameters:
+//	  - in: body
+//	    name: body
+//	    description: Parameters in body (consumer_id, provider_id, service_type) required for creating new connection
+//	    schema:
+//	      $ref: "#/definitions/ConnectionCreateRequestDTO"
+//	responses:
+//	  201:
+//	    description: Connection started
+//	    schema:
+//	      "$ref": "#/definitions/ConnectionInfoDTO"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  422:
+//	    description: Unable to process the request at this point
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ce *ConnectionEndpoint) Create(c *gin.Context) {
 	hermes, err := ce.addressProvider.GetActiveHermes(config.GetInt64(config.FlagChainID))
 	if err != nil {
@@ -191,13 +207,17 @@ func (ce *ConnectionEndpoint) Create(c *gin.Context) {
 
 	err = ce.manager.Connect(consumerID, common.HexToAddress(cr.HermesID), proposalLookup, getConnectOptions(cr))
 	if err != nil {
-		switch err {
-		case connection.ErrAlreadyExists:
+		switch {
+		case errors.Is(err, connection.ErrAlreadyExists):
 			ce.publisher.Publish(quality.AppTopicConnectionEvents, cr.Event(quality.StageConnectionAlreadyExists, err.Error()))
 			c.Error(apierror.Unprocessable("Connection already exists", contract.ErrCodeConnectionAlreadyExists))
-		case connection.ErrConnectionCancelled:
+		case errors.Is(err, connection.ErrConnectionCancelled):
 			ce.publisher.Publish(quality.AppTopicConnectionEvents, cr.Event(quality.StageConnectionCanceled, err.Error()))
 			c.Error(apierror.Unprocessable("Connection cancelled", contract.ErrCodeConnectionCancelled))
+		case errors.Is(err, connection.ErrPromisedAmountUnknown):
+			ce.publisher.Publish(quality.AppTopicConnectionEvents, cr.Event(quality.StageConnectionUnknownError, err.Error()))
+			log.Error().Err(err).Msg("Failed to connect")
+			c.Error(apierror.Unprocessable("Failed to connect: "+err.Error(), contract.ErrCodeConnectionPromisedAmountUnknown))
 		default:
 			ce.publisher.Publish(quality.AppTopicConnectionEvents, cr.Event(quality.StageConnectionUnknownError, err.Error()))
 			log.Error().Err(err).Msg("Failed to connect")
@@ -216,22 +236,37 @@ func (ce *ConnectionEndpoint) Create(c *gin.Context) {
 
 // Kill stops connection
 // swagger:operation DELETE /connection Connection connectionCancel
-// ---
-// summary: Stops connection
-// description: Stops current connection
-// responses:
-//   202:
-//     description: Connection stopped
-//   422:
-//     description: Unable to process the request at this point (e.g. no active connection exists)
-//     schema:
-//       "$ref": "#/definitions/APIError"
-//   500:
-//     description: Internal server error
-//     schema:
-//       "$ref": "#/definitions/APIError"
+//
+//	---
+//	summary: Stops connection
+//	description: Stops current connection
+//	responses:
+//	  202:
+//	    description: Connection stopped
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  422:
+//	    description: Unable to process the request at this point (e.g. no active connection exists)
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+//	  500:
+//	    description: Internal server error
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
 func (ce *ConnectionEndpoint) Kill(c *gin.Context) {
-	n, _ := strconv.Atoi(c.Query("id"))
+	n := 0
+	id := c.Query("id")
+	if len(id) > 0 {
+		var err error
+		n, err = strconv.Atoi(id)
+		if err != nil {
+			c.Error(apierror.ParseFailed())
+			return
+		}
+	}
+
 	err := ce.manager.Disconnect(n)
 	if err != nil {
 		switch err {
@@ -247,17 +282,56 @@ func (ce *ConnectionEndpoint) Kill(c *gin.Context) {
 
 // GetStatistics returns statistics about current connection
 // swagger:operation GET /connection/statistics Connection connectionStatistics
-// ---
-// summary: Returns connection statistics
-// description: Returns statistics about current connection
-// responses:
-//   200:
-//     description: Connection statistics
-//     schema:
-//       "$ref": "#/definitions/ConnectionStatisticsDTO"
+//
+//	---
+//	summary: Returns connection statistics
+//	description: Returns statistics about current connection
+//	responses:
+//	  200:
+//	    description: Connection statistics
+//	    schema:
+//	      "$ref": "#/definitions/ConnectionStatisticsDTO"
 func (ce *ConnectionEndpoint) GetStatistics(c *gin.Context) {
-	conn := ce.stateProvider.GetState().Connection
+	id := c.Query("id")
+	conn := ce.stateProvider.GetConnection(id)
+
 	response := contract.NewConnectionStatisticsDTO(conn.Session, conn.Statistics, conn.Throughput, conn.Invoice)
+	utils.WriteAsJSON(response, c.Writer)
+}
+
+// GetTraffic returns traffic information about requested connection
+// swagger:operation GET /connection/traffic Connection connectionTraffic
+//
+//	---
+//	summary: Returns connection traffic information
+//	description: Returns traffic information about requested connection
+//	responses:
+//	  200:
+//	    description: Connection traffic
+//	    schema:
+//	      "$ref": "#/definitions/ConnectionTrafficDTO"
+//	  400:
+//	    description: Failed to parse or request validation failed
+//	    schema:
+//	      "$ref": "#/definitions/APIError"
+func (ce *ConnectionEndpoint) GetTraffic(c *gin.Context) {
+	n := 0
+	id := c.Query("id")
+	if len(id) > 0 {
+		var err error
+		n, err = strconv.Atoi(id)
+		if err != nil {
+			c.Error(apierror.ParseFailed())
+			return
+		}
+	}
+
+	traffic := ce.manager.Stats(n)
+
+	response := contract.ConnectionTrafficDTO{
+		BytesSent:     traffic.BytesSent,
+		BytesReceived: traffic.BytesReceived,
+	}
 	utils.WriteAsJSON(response, c.Writer)
 }
 
@@ -285,6 +359,7 @@ func AddRoutesForConnection(
 			connGroup.PUT("/connection", connectionEndpoint.Create)
 			connGroup.DELETE("/connection", connectionEndpoint.Kill)
 			connGroup.GET("/connection/statistics", connectionEndpoint.GetStatistics)
+			connGroup.GET("/connection/traffic", connectionEndpoint.GetTraffic)
 		}
 		return nil
 	}
